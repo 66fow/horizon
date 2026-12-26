@@ -596,14 +596,40 @@ uvec2 hz_record_rest(uvec3 hz_lo, uvec3 hz_hi, uint hz_k) {\n    \
         | ((hz_g * (hz_t & 255u) / 255u) << 16u) | hz_alpha;\n    \
     return uvec2((hz_hi.x & 0xffffu) | (hz_pl << 16u), hz_c);\n\
 }\n\
+float hz_far_height(float hz_base, uint hz_code) {\n    \
+    return hz_code == 8u ? (hz_base + 1.0) - 1.0 / 9.0 : hz_base + float(hz_code) * 0.125;\n\
+}\n\
 void hz_far_corner(uvec3 hz_lo, uvec3 hz_hi, uint hz_k, out uvec3 hz_p, out uint hz_uv) {\n    \
     uint hz_axis = hz_hi.z & 3u;\n    \
+    if (hz_axis == 3u) {\n        \
+        uint hz_flags = hz_hi.z;\n        \
+        vec3 hz_base = uintBitsToFloat(uvec3(hz_lo.z,hz_hi.x,hz_hi.y));\n        \
+        uint hz_height = 1u + ((hz_flags >> 20u) & 31u);\n        \
+        ivec3 hz_delta = ivec3(uvec3(hz_flags) << uvec3(24u,16u,12u)) >> uvec3(28u,24u,28u);\n        \
+        uint hz_shape = (hz_flags >> 29u) & 3u;\n        \
+        vec2 hz_extent = hz_shape == 1u ? vec2(0.0,1.0) : (hz_shape == 2u ? vec2(1.0,0.0) : vec2(0.9));\n        \
+        uvec3 hz_upper = floatBitsToUint(hz_base + vec3(hz_extent.x, float(hz_height), hz_extent.y)) + uvec3(hz_delta);\n        \
+        bool hz_foot = hz_k == 1u || hz_k == 2u;\n        \
+        bool hz_right = hz_k >= 2u;\n        \
+        hz_p = uvec3(hz_right != ((hz_flags & 4u) != 0u) ? hz_upper.x : hz_lo.z,\n                     \
+                     hz_foot ? hz_hi.x : hz_upper.y,\n                     \
+                     hz_right != ((hz_flags & 8u) != 0u) ? hz_upper.z : hz_hi.y);\n        \
+        hz_uv = (hz_right ? 32u : 0u) | (hz_foot ? (hz_height << 21u) : 0u);\n        \
+        return;\n    \
+    }\n    \
     uint hz_rev = (hz_hi.z >> 2u) & 1u;\n    \
-    float hz_plane = float(int(hz_lo.z));\n    \
-    float hz_u0 = float(int(hz_hi.x));\n    \
-    float hz_v0 = float(int(hz_hi.y));\n    \
+    float hz_plane = float(int(hz_lo.z << 8u) >> 8);\n    \
+    float hz_u0 = float(int(hz_hi.x << 6u) >> 6);\n    \
+    float hz_v0 = float(int(hz_hi.y << 6u) >> 6);\n    \
     float hz_u1 = hz_u0 + float((hz_hi.z >> 3u) & 0x7ffu);\n    \
     float hz_v1 = hz_v0 + float((hz_hi.z >> 14u) & 0x7ffu);\n    \
+    uint hz_code = (hz_lo.z >> 24u) & 15u;\n    \
+    if (hz_axis == 0u) {\n        \
+        hz_plane = hz_far_height(hz_plane, hz_code);\n    \
+    } else {\n        \
+        hz_v0 = hz_far_height(hz_v0, hz_code);\n        \
+        hz_v1 = hz_far_height(hz_v1, hz_lo.z >> 28u);\n    \
+    }\n    \
     uint hz_c = hz_rev == 1u ? (3u - hz_k) : hz_k;\n    \
     float hz_fv = hz_c <= 1u ? hz_v1 : hz_v0;\n    \
     bool hz_first = hz_c == 0u || hz_c == 3u;\n    \
@@ -614,9 +640,26 @@ void hz_far_corner(uvec3 hz_lo, uvec3 hz_hi, uint hz_k, out uvec3 hz_p, out uint
     } else if (hz_axis == 2u) {\n        \
         hz_pos = vec3(hz_plane, hz_fv, hz_fu);\n    \
     }\n    \
-    uvec2 hz_fuv = uvec2(vec2(hz_fu - hz_u0, hz_v1 - hz_fv) * 32.0);\n    \
+    uvec2 hz_fuv = uvec2(vec2(hz_fu - hz_u0, ceil(hz_v1) - hz_fv) * 32.0 + vec2(0.5));\n    \
     hz_p = floatBitsToUint(hz_pos);\n    \
     hz_uv = hz_fuv.x | (hz_fuv.y << 16u);\n\
+}\n\
+uvec2 hz_far_rest(uvec3 hz_lo, uvec3 hz_hi, uint hz_k) {\n    \
+    if ((hz_hi.z & 3u) == 3u) {\n        \
+        uint hz_lower = (hz_lo.y & 0xff0fffffu) | ((hz_hi.z >> 5u) & 0x00f00000u);\n        \
+        return uvec2(hz_k == 1u || hz_k == 2u ? hz_lower : hz_lo.y, hz_lo.x);\n    \
+    }\n    \
+    uint hz_codes = hz_k >= 2u ? hz_hi.y : hz_hi.x;\n    \
+    uint hz_code = (hz_codes >> (26u + (hz_k & 1u) * 3u)) & 7u;\n    \
+    uint hz_color = hz_lo.x;\n    \
+    if (hz_code != 0u) {\n        \
+        uint hz_table = hz_code > 3u ? 0xffaa80bfu : 0x6699ccffu;\n        \
+        uint hz_step = (hz_table >> ((hz_code & 3u) * 8u)) & 255u;\n        \
+        uvec3 hz_rgb = (uvec3(hz_color) >> uvec3(0u, 8u, 16u)) & uvec3(255u);\n        \
+        uvec3 hz_lit = (hz_rgb * hz_step + uvec3(127u)) / uvec3(255u);\n        \
+        hz_color = (hz_color & 0xff000000u) | hz_lit.x | (hz_lit.y << 8u) | (hz_lit.z << 16u);\n    \
+    }\n    \
+    return uvec2(hz_lo.y, hz_color);\n\
 }\n";
 
 /// GLSL: a flat-drawn vertex's inputs, and its quad's four corners' positions (`hz_cp0`..) and
@@ -656,7 +699,7 @@ const PULL_FLAT: &str = "    uint hz_qv = uint(gl_VertexIndex);\n    \
         hz_far_corner(hz_lo, hz_hi, 1u, hz_cp1, hz_uv1);\n        \
         hz_far_corner(hz_lo, hz_hi, 2u, hz_cp2, hz_uv2);\n        \
         hz_far_corner(hz_lo, hz_hi, 3u, hz_cp3, hz_uv3);\n        \
-        hz_rest = uvec2(hz_lo.y, hz_lo.x);\n    \
+        hz_rest = hz_far_rest(hz_lo, hz_hi, hz_own);\n    \
     } else if (hz_rec) {\n        \
         hz_record_corner(hz_lo, hz_hi, 0u, hz_cp0, hz_uv0);\n        \
         hz_record_corner(hz_lo, hz_hi, 1u, hz_cp1, hz_uv1);\n        \
