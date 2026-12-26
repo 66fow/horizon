@@ -2544,7 +2544,10 @@ fn write_region_records(
                     )
                 }
                 Record::Delete => BackendRecord::Delete,
-                Record::Tag(_) | Record::Proto(..) | Record::Poi(..) => match tag {
+                Record::Tag(_)
+                | Record::EntityBatch(_)
+                | Record::Proto(..)
+                | Record::Poi(..) => match tag {
                     Some(tag) => BackendRecord::Tag(tag),
                     None => BackendRecord::Delete,
                 },
@@ -2637,10 +2640,18 @@ fn region_path(root: &Path, folder: &str, rx: i32, rz: i32) -> PathBuf {
     root.join(format!("{folder}/r.{rx}.{rz}.mca"))
 }
 
+// Only an immutable NBT envelope is deferred, never a live entity or a mod
+// callback. A pending read may get here first; it shares the writer's value.
+type EntityBatch = std::sync::LazyLock<
+    Arc<NamedTag>,
+    Box<dyn FnOnce() -> Arc<NamedTag> + Send + Sync>,
+>;
+
 /// A record waiting for the writer thread.
 #[derive(Clone)]
 enum Record {
     Tag(Arc<NamedTag>),
+    EntityBatch(Arc<EntityBatch>),
     /// A chunk to encode on the writer thread.
     /// The old chunk's calculated blending data is taken when the save is
     /// requested ([`SaveDir::calculated_blending`]): a snapshot of that save.
@@ -2665,9 +2676,31 @@ struct Encoding {
     block_entities: Option<Arc<block_entity_cache::BlockEntityCache>>,
 }
 impl Record {
+    fn entities((x, z): (i32, i32), entities: Vec<Tag>, defer: bool) -> Self {
+        if entities.is_empty() {
+            return Self::Delete;
+        }
+        let wrap = move || {
+            Arc::new(NamedTag {
+                name: "".into(),
+                tag: Tag::compound([
+                    ("DataVersion", Tag::Int(DATA_VERSION)),
+                    ("Position", Tag::IntArray(vec![x, z])),
+                    ("Entities", Tag::List(entities)),
+                ]),
+            })
+        };
+        if defer {
+            Self::EntityBatch(Arc::new(EntityBatch::new(Box::new(wrap))))
+        } else {
+            Self::Tag(wrap())
+        }
+    }
+
     fn tag(&self) -> Option<Arc<NamedTag>> {
         match self {
             Record::Tag(t) => Some(t.clone()),
+            Record::EntityBatch(t) => Some(Arc::clone(std::sync::LazyLock::force(t.as_ref()))),
             Record::Chunk(c, e, blending) => Some(Arc::new(encode_saved(
                 c,
                 e.registry,
@@ -2693,6 +2726,22 @@ impl Record {
             Record::Delete => None,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn queued_entity_snapshot_matches_direct_save_and_empty_deletes() {
+    let key = (-19, 6);
+    let tags = vec![Tag::compound([("id", Tag::String("minecraft:pig".into()))])];
+    let expected = Record::entities(key, tags.clone(), false).tag().unwrap();
+    let queued = Record::entities(key, tags.clone(), true);
+    let pending = queued.clone().tag().unwrap();
+    let written = queued.tag().unwrap();
+    assert!(Arc::ptr_eq(&pending, &written));
+    assert_eq!(written, expected);
+    assert_eq!(pending.tag.get("Position"), Some(&Tag::IntArray(vec![-19, 6])));
+    assert_eq!(pending.tag.get("Entities"), Some(&Tag::List(tags)));
+    assert!(matches!(Record::entities(key, vec![], true), Record::Delete));
 }
 
 /// Context a backend needs to decode or encode a full chunk.
@@ -3723,28 +3772,27 @@ impl SaveDir {
     }
     /// Write the entity chunks (`EntityStorage`): an empty list deletes it.
     pub fn save_entities(&self, chunks: Vec<((i32, i32), Vec<Tag>)>) -> Result<()> {
-        self.write_entities(chunks, true)
+        self.write_entities(chunks, true, false)
     }
     /// `save_entities` on the writer thread.
     pub fn save_entities_later(&self, chunks: Vec<((i32, i32), Vec<Tag>)>) -> Result<()> {
-        self.write_entities(chunks, false)
+        self.write_entities(chunks, false, false)
     }
-    fn write_entities(&self, chunks: Vec<((i32, i32), Vec<Tag>)>, wait: bool) -> Result<()> {
+    /// A snapshot of all resident chunks. Keep unloads on save_entities_later.
+    pub fn save_resident_entities_later(&self, chunks: Vec<((i32, i32), Vec<Tag>)>) -> Result<()> {
+        self.write_entities(chunks, false, cfg!(target_os = "ios"))
+    }
+    fn write_entities(
+        &self,
+        chunks: Vec<((i32, i32), Vec<Tag>)>,
+        wait: bool,
+        defer: bool,
+    ) -> Result<()> {
         let records = chunks
             .into_iter()
-            .map(|((x, z), entities)| {
-                let tag = (!entities.is_empty()).then(|| NamedTag {
-                    name: "".into(),
-                    tag: Tag::compound([
-                        ("DataVersion", Tag::Int(DATA_VERSION)),
-                        ("Position", Tag::IntArray(vec![x, z])),
-                        ("Entities", Tag::List(entities)),
-                    ]),
-                });
-                ((x, z), tag)
-            })
+            .map(|(key, tags)| (key, Record::entities(key, tags, defer)))
             .collect();
-        self.write_records("entities", records, wait)
+        self.queue(Folder::Entities, records, wait)
     }
 }
 
