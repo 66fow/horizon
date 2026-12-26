@@ -358,6 +358,11 @@ impl WorkerShared {
                 let (_, sampler) = samplers.get_mut(&job.level).expect("inserted above");
                 sampler.set_approximate(r.approximate);
                 let columns = sampler.grid(r.x, r.z, r.stride, SIDE);
+                if columns.len() != SIDE * SIDE {
+                    // Free all waiters, but never cache a transient sampling
+                    // failure as a permanent refusal or a tile of air.
+                    return encode_tile(None, &[]);
+                }
                 let tile = encode_tile(Some(&columns), biome_names);
                 // Kept only once encoded: an unwind leaves `sampled` false.
                 sampled = true;
@@ -661,6 +666,44 @@ mod tests {
             columns.load(std::sync::atomic::Ordering::Relaxed),
             3 * SIDE * SIDE
         );
+    }
+
+    #[test]
+    fn a_transient_failure_is_retried_and_valid_void_is_kept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Flaky(Arc<AtomicUsize>);
+        impl LodSource for Flaky {
+            fn sampler(self: Arc<Self>) -> Box<dyn LodSampler> {
+                Box::new(Self(self.0.clone()))
+            }
+        }
+        impl LodSampler for Flaky {
+            fn sample(&mut self, _: i32, _: i32) -> Option<crate::lod::Surface> {
+                None
+            }
+            fn grid(&mut self, _: i32, _: i32, _: i32, side: usize) -> Vec<crate::lod::Column> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Vec::new()
+                } else {
+                    vec![crate::lod::Column::default(); side * side]
+                }
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source: Arc<dyn LodSource> = Arc::new(Flaky(calls.clone()));
+        let mut service = Service::with_workers(64, Vec::new(), 1);
+        let void = vec![crate::lod::Column::default(); SIDE * SIDE];
+        for id in 1..=3 {
+            let Verdict::Serve(_) = service.request(1, &request(id, -16), [0.0; 3], true, Instant::now()) else {
+                panic!("served");
+            };
+            service.push(job(1, id, -16, &source));
+            let got = replies(&mut service, 1);
+            assert_eq!(got.len(), 1);
+            let expected = encode_reply(id, (id != 1).then_some(void.as_slice()), &[]);
+            assert_eq!(got[0].1, expected);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]
