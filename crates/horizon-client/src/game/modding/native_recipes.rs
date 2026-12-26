@@ -40,7 +40,7 @@ pub(super) struct RecipeTables {
     /// The server's recipes of the types its native mods sent (`horizon:
     /// recipe_content`) over the window's own: what `Game::recipes` reads on
     /// a client once they came.
-    synced: Option<horizon_client::crafting::Recipes>,
+    pub(super) synced: Option<Arc<horizon_client::crafting::Recipes>>,
     /// The display numbers of those recipes: the server numbers its book's
     /// displays over its own recipe set, a world's data pack recipes
     /// included, so the book numbers them the same (`Game::display_index`).
@@ -58,7 +58,7 @@ impl RecipeTables {
         &mut self,
         recipes: horizon_client::crafting::Recipes,
     ) {
-        self.synced = Some(recipes);
+        self.synced = Some(Arc::new(recipes));
     }
 }
 
@@ -565,7 +565,7 @@ impl Game<'_> {
     /// The server's recipes a client was sent, over its own; None on a
     /// server and until a server sends any.
     pub(super) fn synced_recipes(&self) -> Option<&horizon_client::crafting::Recipes> {
-        self.recipe_tables.synced.as_ref()
+        self.recipe_tables.synced.as_deref()
     }
     /// The display numbers the recipe book reads: the server's recipes',
     /// once a server sent them, else the world's own.
@@ -662,7 +662,7 @@ impl Game<'_> {
         })();
         match built {
             Ok((recipes, index)) => {
-                self.recipe_tables.synced = Some(recipes);
+                self.recipe_tables.synced = Some(Arc::new(recipes));
                 self.recipe_tables.synced_index = Some(index);
                 // What was made of the window's own recipes is made again.
                 self.recipe_tables.tables = None;
@@ -1039,7 +1039,7 @@ mod tests {
                     game.res.core.item_data.context(),
                 )
                 .unwrap();
-                game.recipe_tables.synced = Some(recipes);
+                game.recipe_tables.synced = Some(std::sync::Arc::new(recipes));
                 let made = level
                     .recipe_for(
                         game,
