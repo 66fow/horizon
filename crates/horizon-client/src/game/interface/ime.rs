@@ -8,6 +8,25 @@ use horizon_client::{
     preedit::{self, PreeditEvent},
 };
 
+#[cfg(any(target_os = "ios", test))]
+fn defer_ime_show(pending: &mut bool, candidate: bool) -> bool {
+    let defer = candidate && !*pending;
+    *pending = defer;
+    defer
+}
+
+#[cfg(test)]
+#[test]
+fn transient_menu_focus_never_opens_the_keyboard() {
+    let mut pending = false;
+    // First field vanishes. The next menu keeps its field focused.
+    assert!(defer_ime_show(&mut pending, true));
+    assert!(!defer_ime_show(&mut pending, false));
+    assert!(defer_ime_show(&mut pending, true));
+    assert!(!defer_ime_show(&mut pending, true));
+    assert!(!pending);
+}
+
 impl Game<'_> {
     /// Whether a text box has focus right now (the fields `ime_commit` can fill).
     pub(super) fn text_field_focused(&mut self) -> bool {
@@ -59,6 +78,15 @@ impl Game<'_> {
         #[cfg(not(target_os = "ios"))]
         let restore = false;
         let want = self.text_field_focused();
+        #[cfg(target_os = "ios")]
+        {
+            // A menu can expose a focused field for a single draw. Filter
+            // that transition only; chat, restoration and hides are immediate.
+            let transient = want && !self.ime_allowed && !restore && self.screen != Screen::Chat;
+            if defer_ime_show(&mut self.ios_pending_ime_show, transient) {
+                return;
+            }
+        }
         if (restore || want != self.ime_allowed)
             && let Some(window) = &self.window
         {
