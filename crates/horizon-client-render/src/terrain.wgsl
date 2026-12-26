@@ -40,7 +40,8 @@ struct Globals {
     hdr_light: vec4<f32>,
     // What `hdr_written` reads (hdr_light.wgsl): the display's headroom, the look and debug.
     hdr_settings: vec4<f32>,
-    // The eye fog is measured from, camera-relative: zero but in a mod's world view.
+    // xyz: the eye fog is measured from, camera-relative. w: the radius
+    // where near sections may overlap distant tiles, zero in a mod's view.
     view_origin: vec4<f32>,
     // A mod's world view's own, zero outside one (gfx/world_views.rs's `ViewCamera`): x -1 when
     // mirrored (its screen runs right to left), else 1; y the clip-space depth its clip plane's
@@ -343,16 +344,26 @@ fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
 }
 // A fading tile or section is drawn a hair toward the camera (depth is
 // reversed: nearer is larger), the newer the more, so it wins where it draws
-// over the solid tiles it replaces. Distant tiles go back by 0.2% of their
-// distance, so near chunks win over tiles still under them (gfx/lod.rs's
+// over the solid tiles it replaces. Where near terrain can overlap a tile,
+// send it back by 0.2% so near chunks win (gfx/lod.rs's
 // `previous`, columns not complete yet): near water lies a little below a
 // tile's (vanilla's fluid corner heights), and under a smaller step the
 // tile's drew over it, two waters, opaque. A tile's UV step is 1/32, a
 // section's 1/32768 (`terrain_uv`).
-fn fade_depth(clip: vec4<f32>, w: f32) -> vec4<f32> {
+fn fade_depth(clip: vec4<f32>, w: f32, horizontal: vec2<f32>) -> vec4<f32> {
     let code = fade_code(w);
     let tile = instance_step(w) > 0.001;
-    var scale = select(1.0, 1.0 - 2e-3, tile);
+    var scale = 1.0;
+    if tile {
+        // Return to the geometry's true depth over the eight blocks
+        // beyond the outermost full-detail corner.
+        // A constant scale moved the far shore several blocks behind
+        // its geometry. Secondary views retain their original bias.
+        let radius = globals.view_origin.w;
+        let beyond = dot(horizontal, horizontal) - radius * radius;
+        let overlap = 1.0 - clamp(beyond / (16.0 * radius + 64.0), 0.0, 1.0);
+        scale -= 2e-3 * select(1.0, overlap, radius > 0.0);
+    }
     if code != 0u && (code - 1u) % 129u < 64u {
         scale *= 1.0 + 5e-6 * f32(64u - (code - 1u) % 129u);
     } else if code != 0u && !tile {
@@ -597,18 +608,45 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
         vec3((u << 10u) | (v << 26u), (hi.x & 0xffffu) | (packed_light << 16u), color));
 }
 // `lod::packed::Face::vertices`: corner `corner` of the far record whose words are lo (0 to
-// 2) and hi (3 to 5). A far quad is a rectangle in an axis-aligned plane with one colour,
+// 2) and hi (3 to 5). A far quad is a rectangle in an axis-aligned plane with one tint,
 // one light and one layer, so the record holds the rectangle and this rebuilds the four
 // corners and the UVs `lod::mesh::emit_quad` derived from them. The two have to agree, and
 // `lod::mesh`'s `every_quad_the_mesher_emits_packs_and_comes_back` is what holds them to it.
 fn far_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     let axis = hi.z & 3u;
+    if axis == 3u {
+        // A vertical cutout. Restore the model's exact rounded edges
+        // from the lower coordinates and three signed bit corrections.
+        let flags = hi.z;
+        let base = bitcast<vec3<f32>>(vec3(lo.z, hi.x, hi.y));
+        let height = 1u + ((flags >> 20u) & 31u);
+        let delta = bitcast<vec3<i32>>(vec3(flags) << vec3(24u,16u,12u)) >> vec3(28u,24u,28u);
+        let shape = (flags >> 29u) & 3u;
+        let extent = select(select(vec2(0.9), vec2(0.0, 1.0), shape == 1u), vec2(1.0, 0.0), shape == 2u);
+        let upper = bitcast<vec3<u32>>(base + vec3(extent.x, f32(height), extent.y)) + bitcast<vec3<u32>>(delta);
+        let foot = corner == 1u || corner == 2u;
+        let right = corner >= 2u;
+        let high = vec3(right != ((flags & 4u) != 0u), !foot, right != ((flags & 8u) != 0u));
+        let pos = select(bitcast<vec3<u32>>(base), upper, high);
+        let uv = select(0u, 32u, right) | select(0u, height << 21u, foot);
+        let lower = (lo.y & 0xff0fffffu) | ((flags >> 5u) & 0x00f00000u);
+        return ArenaCorner(pos, vec3(uv, select(lo.y, lower, foot), lo.x));
+    }
     let reversed = (hi.z >> 2u) & 1u;
-    let plane = f32(bitcast<i32>(lo.z));
-    let u0 = f32(bitcast<i32>(hi.x));
-    let v0 = f32(bitcast<i32>(hi.y));
+    let u0 = f32(bitcast<i32>(hi.x << 6u) >> 6u);
     let u1 = u0 + f32((hi.z >> 3u) & 0x7ffu);
-    let v1 = v0 + f32((hi.z >> 14u) & 0x7ffu);
+    let base_v = f32(bitcast<i32>(hi.y << 6u) >> 6u);
+    let base = vec3(f32(bitcast<i32>(lo.z << 8u) >> 8u), base_v,
+                    base_v + f32((hi.z >> 14u) & 0x7ffu));
+    // The eighths used by snow and the one-ninth inset used by fluids
+    // share a nibble. Keep the subtraction order of the CPU mesher.
+    let low = (lo.z >> 24u) & 15u;
+    let code_y = select(vec3(0u, low, lo.z >> 28u), vec3(low, 0u, 0u), axis == 0u);
+    let edges = select(base + vec3<f32>(code_y) * 0.125,
+                       (base + vec3(1.0)) - vec3(1.0 / 9.0), code_y == vec3(8u));
+    let plane = edges.x;
+    let v0 = edges.y;
+    let v1 = edges.z;
     // `points.reverse()`, which is what the mesher does for Down, South and East.
     let c = select(corner, 3u - corner, reversed == 1u);
     let far_v = select(v0, v1, c <= 1u);
@@ -623,11 +661,21 @@ fn far_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     } else if axis == 2u {
         pos = vec3(plane, far_v, far_u);
     }
-    // The UV is `[u, -v]` of the face counted from its corner, which is `[u0, -v1]`: every
-    // coordinate is whole, so the mesher's `floor` of the least corner is the corner itself.
-    let uv = vec2<u32>(vec2(far_u - u0, v1 - far_v) * TILED_UV_STEPS);
-    // Word 1 is the layer with the light, word 0 the colour, as a vertex holds them.
-    return ArenaCorner(bitcast<vec3<u32>>(pos), vec3(uv.x | (uv.y << 16u), lo.y, lo.x));
+    // The UV is counted from floor([u0, -v1]), including the exposed edge
+    // between snow layers of different heights.
+    let uv = vec2<u32>(vec2(far_u - u0, ceil(v1) - far_v) * TILED_UV_STEPS + vec2(0.5));
+    // Two brightness ratios follow each edge. Preserve HDR and emission.
+    let codes = select(hi.x, hi.y, corner >= 2u);
+    let code = (codes >> (26u + (corner & 1u) * 3u)) & 7u;
+    var color = lo.x;
+    if code != 0u {
+        let table = select(0x6699ccffu, 0xffaa80bfu, code > 3u);
+        let brightness = (table >> ((code & 3u) * 8u)) & 255u;
+        let rgb = (vec3(lo.x) >> vec3(0u, 8u, 16u)) & vec3(255u);
+        let lit = (rgb * brightness + vec3(127u)) / vec3(255u);
+        color = (lo.x & 0xff000000u) | lit.x | (lit.y << 8u) | (lit.z << 16u);
+    }
+    return ArenaCorner(bitcast<vec3<u32>>(pos), vec3(uv.x | (uv.y << 16u), lo.y, color));
 }
 // A solid draw's vertex `vertex`, and the slot its block is found by (`block_slots`, 64
 // slots a block): the vertex's own, or its quad's record's. `packed`: it has a record.
@@ -784,7 +832,7 @@ fn lit_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
     light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
     let pos = position + origin;
     var out: TerrainOut;
-    out.clip = fade_depth(globals.view_proj * vec4(pos, 1.0), w);
+    out.clip = fade_depth(globals.view_proj * vec4(pos, 1.0), w, pos.xz);
     out.local = position;
     out.uv = uv;
     out.layer = layer;
