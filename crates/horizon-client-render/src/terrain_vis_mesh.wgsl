@@ -42,7 +42,7 @@ fn ms_vis_opaque(
         let page = (mesh_cull.counts.z >> 8u) & 0x3fu;
         let position = bitcast<vec3<f32>>(s.c.p);
         vis_opaque_out.vertices[lane] = VisMeshIdOut(
-            fade_depth(globals.view_proj * vec4(position + origin.xyz, 1.0), origin.w),
+            fade_depth(globals.view_proj * vec4(position + origin.xyz, 1.0), origin.w, (position + origin.xyz).xz),
             vis_mesh_id(page, s),
         );
     }
@@ -103,7 +103,7 @@ fn ms_vis_cutout(
         let pos = position + origin.xyz;
         let block = max(f32(light.y), dynamic_block_light(pos));
         vis_cutout_out.vertices[lane] = VisMeshCutoutOut(
-            fade_depth(globals.view_proj * vec4(pos, 1.0), origin.w),
+            fade_depth(globals.view_proj * vec4(pos, 1.0), origin.w, pos.xz),
             vis_mesh_id(page, s),
             terrain_uv(uv, origin.w),
             layer,
