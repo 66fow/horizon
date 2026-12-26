@@ -1187,6 +1187,8 @@ struct Game<'a> {
     ime_allowed: bool,
     #[cfg(target_os = "ios")]
     ios_restore_ime: bool,
+    #[cfg(target_os = "ios")]
+    ios_pending_ime_show: bool,
     /// The candidate window's area last given to the window, in pixels.
     ime_area: Option<[i32; 4]>,
     /// When the window lost focus, while it is still without
@@ -1264,7 +1266,7 @@ struct Game<'a> {
     #[cfg(target_os = "ios")]
     redraw_requested: Option<horizon_client::spans::Laps>,
     #[cfg(target_os = "ios")]
-    redraw_finished: Option<horizon_client::spans::Laps>,
+    redraw_finished: Option<window_handler::RedrawInterval>,
     /// This idle turn armed the hidden-window fallback before UIKit drains redraws.
     #[cfg(target_os = "ios")]
     ios_redraw_retry: bool,
@@ -10201,6 +10203,7 @@ impl Game<'_> {
                             renderer.interrupt_ios_pacing();
                         }
                         self.ios_restore_ime = focused;
+                        self.ios_pending_ime_show = false;
                     }
                     if focused {
                         self.regrab_on_refocus();
@@ -11273,6 +11276,8 @@ impl Game<'_> {
                         if settled {
                             self.warm_inventory_icons();
                         }
+                        #[cfg(target_os = "ios")]
+                        self.warm_recipe_catalog(settled && elapsed <= Duration::from_millis(21));
                         self.limit_frame(settled);
                     }
                     let paused = self.pauses_game();
@@ -11413,7 +11418,7 @@ impl Game<'_> {
                     }
                     #[cfg(target_os = "ios")]
                     if rendered && self.focused && horizon_client::spans::recording_here() {
-                        self.redraw_finished = Some(horizon_client::spans::laps());
+                        self.redraw_finished = Some(window_handler::RedrawInterval::start());
                     }
                 }
                 _ => {}
@@ -11649,6 +11654,8 @@ impl<'a> Game<'a> {
             ime_allowed: false,
             #[cfg(target_os = "ios")]
             ios_restore_ime: false,
+            #[cfg(target_os = "ios")]
+            ios_pending_ime_show: false,
             ime_area: None,
             focus_lost: None,
             modifiers: winit::keyboard::ModifiersState::empty(),
