@@ -47,6 +47,7 @@ impl Game<'_> {
             remote.session.cancel_far_terrain();
         }
         self.lod = None;
+        self.lod_request = None;
         self.lod_source_attempted = false;
         self.lod_observe.clear();
         self.far_beacons.clear();
@@ -65,7 +66,7 @@ impl Game<'_> {
         let in_world = self.renderer.is_some() && self.player.is_some() && self.title.is_none();
         let enabled = in_world && self.far_terrain_choice().0 > 0;
         if !enabled {
-            if self.lod.is_some() || self.lod_source_attempted {
+            if self.lod.is_some() || self.lod_source_attempted || self.lod_request.is_some() {
                 self.clear_lod();
             }
             if in_world {
@@ -88,12 +89,15 @@ impl Game<'_> {
         if self.lod_source_attempted || self.export_server_calls_blocked() {
             return;
         }
-        self.lod_source_attempted = true;
-        let arm_first_load = std::mem::take(&mut self.lod_first_load);
         self.lod_level = None;
         let dim = self.dim;
         let source = match (&self.integrated, self.server_far_terrain(), &self.remote) {
-            (Some(server), ..) => server.call(move |game| game.lod_source_in(dim)).flatten(),
+            (Some(server), ..) => {
+                let Some(source) = server.poll_lod_source(dim, &mut self.lod_request) else {
+                    return;
+                };
+                Some(source)
+            }
             (None, Some(offer), Some(remote)) => {
                 let states = self.res.facts().states.len() as u32;
                 let biomes = self.res.biomes().index.clone();
@@ -148,10 +152,16 @@ impl Game<'_> {
                         });
                     terrain::Bobby::new(bobby, decode, self.res.facts())
                 });
-                terrain::ServerTerrain::with_bobby(dir, bobby) as _
+                terrain::ServerTerrain::with_models(
+                    dir,
+                    bobby,
+                    horizon_client::lod::HangingStates::new(self.pack.assets.registry),
+                ) as _
             }),
             _ => Some(self.streaming.lod_source()),
         };
+        self.lod_source_attempted = true;
+        let arm_first_load = std::mem::take(&mut self.lod_first_load);
         if let Some(source) = source {
             let mut lod = horizon_client::lod::Lod::new(source, self.worker_context());
             if arm_first_load {
@@ -160,6 +170,7 @@ impl Game<'_> {
             // Far tiles are never in the ray scene: the arenas' looks alone.
             lod.set_looks(self.streaming.looks, self.streaming.nether_shading);
             lod.set_shader_pack(self.streaming.shader_pack);
+            lod.set_smooth_lighting(self.streaming.smooth_lighting);
             self.lod = Some(lod);
             let resident: Vec<_> = self.world.chunks.keys().copied().collect();
             self.lod_observe_later(resident);
@@ -459,6 +470,12 @@ impl Game<'_> {
                 let lod_distance = far_distance.min(horizon_client::lod::MAX_CHUNKS);
                 lod.set_near_loading(self.streaming.terrain_loading());
                 lod.set_reduced_detail(far_reduced);
+                lod.prioritize_view(
+                    self.yaw,
+                    self.settings.fov as f32,
+                    lod_aim,
+                    [renderer.config.width, renderer.config.height],
+                );
                 // The covered columns change only with the complete ones and
                 // the render area: rebuilt then, not every frame.
                 let at = (
@@ -492,7 +509,11 @@ impl Game<'_> {
                 // A finished job can hold hundreds of tiles: spread them
                 // over frames rather than stall one.
                 horizon_client::spans::time("lod_upload", || {
-                    renderer.upload_lods(std::time::Duration::from_millis(2))
+                    renderer.upload_lods(if cfg!(target_os = "ios") {
+                        std::time::Duration::from_micros(700)
+                    } else {
+                        std::time::Duration::from_millis(2)
+                    })
                 });
             }
         }
