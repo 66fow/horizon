@@ -527,6 +527,7 @@ fn int_or_zero(tag: &Tag, name: &str) -> i32 {
 fn out_of_bounds() -> io::Error {
     invalid("section index out of bounds")
 }
+#[derive(Clone)]
 pub struct BlockSection<'r> {
     palette: Vec<BlockStateId>,
     last: Option<(BlockStateId, u32)>,
