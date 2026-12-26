@@ -236,6 +236,33 @@ fn local_index(x: i32, y: i32, z: i32) -> usize {
 pub(crate) type ColumnBounds = [i32; HeightmapType::ALL.len()];
 
 impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
+    /// Independent block storage and heightmaps for disposable decoration.
+    pub(crate) fn copy_for_preview(&self) -> Self
+    where
+        B: Clone,
+    {
+        let blocks = &self.blocks;
+        Self {
+            stage: self.stage,
+            below_zero_retrogen: self.below_zero_retrogen.clone(),
+            position: self.position,
+            blocks: TerrainBlocks {
+                min_y: blocks.min_y,
+                height: blocks.height,
+                sections: blocks.sections.clone(),
+                non_air: blocks.non_air.clone(),
+                registry: blocks.registry,
+                properties: blocks.properties.clone(),
+                air: blocks.air,
+                void_air: blocks.void_air,
+            },
+            heightmaps: self.heightmaps.clone(),
+            postprocessing: self.postprocessing.clone(),
+            block_ticks: self.block_ticks.clone(),
+            fluid_ticks: self.fluid_ticks.clone(),
+        }
+    }
+
     /// Its heap bytes by part (`horizon-ctl memory`; scheduled ticks not
     /// counted): packed block storage, the sections' palettes and lists,
     /// heightmaps, and the rest (post-processing marks, non-air counts).
@@ -560,7 +587,7 @@ impl<'r, B: TerrainBlockStates> TerrainChunk<'r, B> {
     /// `visit(state, count)` runs: an all-air or one-state section's part at
     /// once, a mixed section's blocks one by one from its storage. The same
     /// states `block` reads.
-    pub(crate) fn column_runs(
+    pub fn column_runs(
         &self,
         x: i32,
         z: i32,
