@@ -238,6 +238,38 @@ pub struct ProtoChunk {
     full: bool,
 }
 impl ProtoChunk {
+    /// An independent pre-feature input for a neighbouring far decoration
+    /// batch. Never share a structure's mutable one-shot placement state,
+    /// attached data, saved chunks, or an already decorated neighbourhood.
+    pub fn copy_for_preview(&self) -> Option<Self> {
+        if self.full
+            || self.decorated
+            || self.terrain.generation_stage() != PreLightChunkStage::Terrain
+            || !self.data.bundled_surface
+            || !self.structure_starts.is_empty()
+            || !self.own_starts.is_empty()
+            || !self.entities.is_empty()
+            || !self.block_entities.is_empty()
+            || !self.saved_root.is_empty()
+            || self.terrain.block_ticks().count() != 0
+            || self.terrain.fluid_ticks().count() != 0
+        {
+            return None;
+        }
+        Some(Self {
+            terrain: self.terrain.copy_for_preview(),
+            biomes: self.biomes.clone(),
+            data: self.data.clone(),
+            decorated: false,
+            block_entities: Vec::new(),
+            structure_starts: Vec::new(),
+            own_starts: Starts::default(),
+            entities: Vec::new(),
+            saved_root: Default::default(),
+            full: false,
+        })
+    }
+
     /// Its own heap bytes by part (`horizon-ctl memory`): packed blocks,
     /// section palettes and lists, heightmaps, other terrain data, biomes,
     /// and the box with its structure lists (the starts it shares not counted).
