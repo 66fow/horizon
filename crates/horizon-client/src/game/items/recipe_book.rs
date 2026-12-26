@@ -110,6 +110,63 @@ impl View {
     }
 }
 
+// Only the immutable catalog is prepared away from the game thread. Display
+// IDs, server entries, known recipes and UI state are applied at first use.
+#[cfg(target_os = "ios")]
+#[derive(Default)]
+struct WarmCatalog {
+    stable: u8,
+    pending: Option<CatalogJob>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+struct CatalogJob {
+    recipes: std::sync::Weak<horizon_client::crafting::Recipes>,
+    items: std::sync::Weak<horizon_client::items::Items>,
+    result: std::sync::Arc<std::sync::OnceLock<Book>>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl CatalogJob {
+    fn take_ready(
+        self,
+        recipes: &horizon_client::crafting::Recipes,
+        items: &horizon_client::items::Items,
+    ) -> Option<Book> {
+        // Weak pointers preserve allocation identity even if the old tables
+        // have already been released. Never join or wait for a late worker.
+        if !std::ptr::eq(self.recipes.as_ptr(), recipes)
+            || !std::ptr::eq(self.items.as_ptr(), items)
+        {
+            return None;
+        }
+        std::sync::Arc::into_inner(self.result)?.into_inner()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn warmed_catalog_rejects_a_replaced_table_or_unfinished_worker() {
+    use horizon_client::{crafting::Recipes, items::Items};
+    use std::sync::{Arc, OnceLock};
+    let recipes = Arc::new(Recipes::empty());
+    let items = Arc::new(Items::empty());
+    let ready = || CatalogJob {
+        recipes: Arc::downgrade(&recipes),
+        items: Arc::downgrade(&items),
+        result: Arc::new(OnceLock::from(Book::default())),
+    };
+    assert!(ready().take_ready(&recipes, &items).is_some());
+    assert!(ready().take_ready(&Recipes::empty(), &items).is_none());
+    assert!(ready().take_ready(&recipes, &Items::empty()).is_none());
+    let pending = CatalogJob {
+        result: Arc::default(),
+        ..ready()
+    };
+    let _worker = Arc::clone(&pending.result);
+    assert!(pending.take_ready(&recipes, &items).is_none());
+}
+
 #[derive(Default)]
 pub(super) struct RecipeUi {
     /// Explicit viewport for renderer-less resource-backed fixtures.
@@ -119,6 +176,8 @@ pub(super) struct RecipeUi {
     /// The last authoritative property-set and stonecutter generation.
     pub(super) server_properties: crate::recipe_book::ServerRecipeProperties,
     book: Option<Book>,
+    #[cfg(target_os = "ios")]
+    warm: WarmCatalog,
     tab: Option<Tab>,
     pub(super) search: Option<EditBox>,
     page: usize,
@@ -525,6 +584,10 @@ impl Game<'_> {
     /// the server's recipes arrived, or a new session began.
     pub(super) fn forget_book(&mut self) {
         self.recipe_ui.book = None;
+        #[cfg(target_os = "ios")]
+        {
+            self.recipe_ui.warm = WarmCatalog::default();
+        }
         self.recipe_ui.custom = mod_screen::ModRecipeUi::default();
         self.recipe_tables.books = None;
         self.invalidate_mod_book_placement_catalogues();
@@ -564,10 +627,81 @@ impl Game<'_> {
             },
         );
     }
+    #[cfg(target_os = "ios")]
+    pub(super) fn warm_recipe_catalog(&mut self, settled: bool) {
+        use std::sync::{Arc, OnceLock};
+        const QUIET_FRAMES: u8 = 90;
+        let ui = &mut self.recipe_ui;
+        if ui.book.is_some() || ui.warm.stable >= QUIET_FRAMES {
+            return;
+        }
+        if !settled
+            || !self.focused
+            || self.title.is_some()
+            || self.player.is_none()
+            || self.pending_save.is_some()
+        {
+            ui.warm.stable = 0;
+            return;
+        }
+        ui.warm.stable += 1;
+        if ui.warm.stable < QUIET_FRAMES {
+            return;
+        }
+        // Match Game::recipes and world_items! without copying either table.
+        // Keep unusually large packs on the normal on-demand path.
+        let recipes = self
+            .world_tables
+            .as_ref()
+            .map(|t| &t.recipes)
+            .or(self.recipe_tables.synced.as_ref())
+            .unwrap_or_else(|| &self.res.rest().recipes);
+        if recipes.crafting.len().saturating_add(recipes.cooking.len()) > 8192 {
+            return;
+        }
+        let items = self
+            .server_items
+            .as_ref()
+            .or_else(|| self.world_tables.as_ref().map(|t| &t.items))
+            .unwrap_or_else(|| &self.res.rest().items);
+        let result = Arc::new(OnceLock::new());
+        let job = CatalogJob {
+            recipes: Arc::downgrade(recipes),
+            items: Arc::downgrade(items),
+            result: Arc::clone(&result),
+        };
+        let recipes = Arc::clone(recipes);
+        let items = Arc::clone(items);
+        if std::thread::Builder::new()
+            .name("recipe-catalog".into())
+            .spawn(move || {
+                let _ = horizon_threads::idle_current();
+                if Arc::strong_count(&result) > 1 {
+                    let _ = result.set(Book::build(&recipes, &items));
+                }
+            })
+            .is_ok()
+        {
+            ui.warm.pending = Some(job);
+        }
+    }
+
     fn ensure_book(&mut self) {
         if self.recipe_ui.book.is_none() {
             let _build = horizon_client::spans::guard("inventory_book_catalog");
-            let mut book = Book::build(self.recipes(), self.items());
+            #[cfg(target_os = "ios")]
+            let pending = self.recipe_ui.warm.pending.take();
+            #[cfg(target_os = "ios")]
+            let ready = pending.and_then(|job| job.take_ready(self.recipes(), self.items()));
+            #[cfg(not(target_os = "ios"))]
+            let ready: Option<Book> = None;
+            let mut book = if let Some(book) = ready {
+                let _hit = horizon_client::spans::guard("inventory_book_warm_hit");
+                book
+            } else {
+                let _cold = horizon_client::spans::guard("inventory_book_build");
+                Book::build(self.recipes(), self.items())
+            };
             book.set_display_ids(self.display_index());
             // A server numbers and describes its recipes itself.
             self.server_entries_over(&mut book, self.recipe_ui.server_entries.values());
@@ -1853,6 +1987,10 @@ impl Game<'_> {
         // later one puts its entries over the book as it is.
         if p.replace {
             ui.book = None;
+            #[cfg(target_os = "ios")]
+            {
+                ui.warm = WarmCatalog::default();
+            }
         } else if let Some(mut book) = ui.book.take() {
             self.server_entries_over(&mut book, p.entries.iter());
             self.recipe_ui.book = Some(book);
