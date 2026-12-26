@@ -13953,9 +13953,15 @@ impl Renderer {
             self.refusal = Some(NotDrawn::NoRoom);
             return Ok(None);
         };
+        if let Some(stats) = &mut self.ios_fifo_capture {
+            stats.acquiring();
+        }
         let Some((drawable, suboptimal)) = self.acquire_drawable()? else {
             return Ok(None);
         };
+        if let Some(stats) = &mut self.ios_fifo_capture {
+            stats.acquired();
+        }
         if size != drawable.texture.size() || format != drawable.texture.format() {
             drop(drawable);
             self.ios_fifo_stage.disable();
@@ -13966,7 +13972,13 @@ impl Renderer {
         let copied = crate::spans::time("ios_fifo_copy", || {
             frame_targets::made(&self.device, frame_targets::Kind::Fifo, || {
                 encoder.copy_texture_to_texture(source, drawable.texture.as_image_copy(), size);
-                self.queue.submit([encoder.finish()]);
+                let commands = encoder.finish();
+                let submit = || self.queue.submit([commands]);
+                if let Some(stats) = &self.ios_fifo_capture {
+                    wgpu::hal::metal::Queue::with_completion_probe(stats.copy_probe(), submit);
+                } else {
+                    submit();
+                }
             })
         });
         if copied.is_none() {
@@ -14266,7 +14278,14 @@ impl Renderer {
             self.first_frame = FirstFrame::Drawn;
         }
         let submission = crate::spans::time("submit", || {
-            self.queue.submit(copies.into_iter().chain([commands]))
+            let submit = || self.queue.submit(copies.into_iter().chain([commands]));
+            #[cfg(target_os = "ios")]
+            if staged.is_some()
+                && let Some(stats) = &mut self.ios_fifo_capture
+            {
+                return wgpu::hal::metal::Queue::with_completion_probe(stats.begin_scene(), submit);
+            }
+            submit()
         });
         #[cfg(target_os = "ios")]
         let staged_submit = (staged.is_some() && self.ios_fifo_capture.is_some()).then(Instant::now);
