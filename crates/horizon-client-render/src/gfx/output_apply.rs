@@ -358,11 +358,67 @@ impl StagedRecovery {
     }
 }
 
-// Only store CPU timestamps on complete Staged frames. A GPU reading
-// received here may belong to a much earlier submission.
+// Ordinary GPU timer batches have no FIFO frame IDs. Keep the matching
+// callbacks for this present and the last three successful Staged frames.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Debug, Default)]
+struct MetalFrame {
+    frame: u32,
+    gap: Option<Duration>,
+    drawable: Option<Duration>,
+    scene: Arc<std::sync::atomic::AtomicU64>,
+    copy: Arc<std::sync::atomic::AtomicU64>,
+    pending_copies: u8,
+    scene_at_acquire: bool,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl MetalFrame {
+    fn reset(&mut self) {
+        self.frame = 0;
+        self.gap = None;
+        self.drawable = None;
+        self.pending_copies = 0;
+        self.scene_at_acquire = false;
+        for stamp in [&mut self.scene, &mut self.copy] {
+            // Never reuse a stamp retained by a snapshot or a late callback.
+            if let Some(value) = Arc::get_mut(stamp) {
+                *value.get_mut() = 0;
+            } else {
+                *stamp = Arc::default();
+            }
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn log(&self, gap_frame: u32) {
+        use std::sync::atomic::Ordering;
+        let ms = |d: Option<Duration>| {
+            d.map_or_else(|| "na".to_owned(), |d| format!("{:.3}", d.as_secs_f64() * 1000.0))
+        };
+        let callback = |s: &std::sync::atomic::AtomicU64| {
+            let ns = s.load(Ordering::Acquire);
+            ms((ns != 0).then(|| Duration::from_nanos(ns)))
+        };
+        log::info!(
+            "Horizon iOS Metal history: gap_frame={} frame={} gap_ms={} drawable_ms={} \
+             scene_callback_ms={} copy_callback_ms={} prior_copies_pending={} scene_done_by_acquire_end={}",
+            gap_frame,
+            self.frame,
+            ms(self.gap),
+            ms(self.drawable),
+            callback(&self.scene),
+            callback(&self.copy),
+            self.pending_copies,
+            self.scene_at_acquire,
+        );
+    }
+}
+
 #[cfg(any(target_os = "ios", test))]
 #[derive(Debug)]
 struct StagedGap {
+    history: [MetalFrame; 4],
     frame: u32,
     end: Instant,
     gap: Duration,
@@ -393,6 +449,7 @@ pub(super) struct FifoCapture {
     pub(super) staged: u32,
     pub(super) staged_times: Option<(Instant, Instant)>,
     started: Option<Instant>,
+    history: [MetalFrame; 4],
     slow_staged: Vec<StagedGap>,
     dropped_gaps: u32,
     previous: Option<Instant>,
@@ -418,6 +475,33 @@ impl FifoCapture {
         }
     }
 
+    pub(super) fn begin_scene(&mut self) -> Arc<std::sync::atomic::AtomicU64> {
+        // A refused acquire has no present: overwrite its unnumbered entry.
+        if self.history[0].frame != 0 {
+            self.history.rotate_right(1);
+        }
+        self.history[0].reset();
+        Arc::clone(&self.history[0].scene)
+    }
+
+    pub(super) fn acquiring(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.history[0].pending_copies = self.history[1..]
+            .iter()
+            .filter(|s| s.frame != 0 && s.copy.load(Ordering::Acquire) == 0)
+            .count() as u8;
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(super) fn acquired(&mut self) {
+        let current = &mut self.history[0];
+        current.scene_at_acquire = current.scene.load(std::sync::atomic::Ordering::Acquire) != 0;
+    }
+
+    pub(super) fn copy_probe(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.history[0].copy)
+    }
+
     fn record_gap(
         &mut self,
         previous: Instant,
@@ -435,6 +519,7 @@ impl FifoCapture {
             return;
         }
         self.slow_staged.push(StagedGap {
+            history: self.history.clone(),
             frame: self.sdr + self.hdr,
             end: now,
             gap,
@@ -471,6 +556,17 @@ impl FifoCapture {
         self.max_wait = self.max_wait.max(self.wait);
         self.long_wait += u32::from(self.wait >= Duration::from_millis(28));
         self.max_held = self.max_held.max(held);
+        if self.staged_times.is_some() {
+            let current = &mut self.history[0];
+            current.frame = self.sdr + self.hdr;
+            current.gap = self.previous.map(|prev| now.saturating_duration_since(prev));
+            current.drawable = next_drawable;
+        } else {
+            // Direct frames do not have a pair of Staged submissions.
+            for slot in &mut self.history {
+                slot.frame = 0;
+            }
+        }
         if let Some(previous) = self.previous.replace(now) {
             let gap = now.saturating_duration_since(previous);
             self.gaps += 1;
@@ -515,6 +611,10 @@ impl Renderer {
         self.acquired_at = None;
         if let Some(stats) = &mut self.ios_fifo_capture {
             stats.previous = None;
+            stats.staged_times = None;
+            for slot in &mut stats.history {
+                slot.frame = 0;
+            }
         }
     }
 
@@ -597,6 +697,9 @@ impl Renderer {
                     ms(event.copy),
                     ms(event.present),
                 );
+                for slot in event.history.iter().rev().filter(|s| s.frame != 0) {
+                    slot.log(event.frame);
+                }
             }
         }
         if stats.dropped_gaps != 0 {
@@ -1320,6 +1423,33 @@ mod tests {
             (1, ms(28), ms(2))
         );
         assert_eq!((stats.gpu_samples, stats.gpu_late), (2, 1));
+    }
+
+    #[test]
+    fn late_metal_callback_does_not_mark_a_new_frame_after_ring_wrap() {
+        use std::sync::atomic::Ordering;
+        let mut stats = FifoCapture::begin();
+        let mut now = stats.started.unwrap();
+        let ms = Duration::from_millis;
+        let mut late = None;
+        for n in 1..=8 {
+            stats.begin_scene().store(11, Ordering::Release);
+            stats.acquiring();
+            if n == 2 {
+                late = Some(stats.copy_probe());
+            } else {
+                stats.copy_probe().store(7, Ordering::Release);
+            }
+            now += if n == 4 { ms(33) } else { ms(16) };
+            stats.staged_times = Some((now - ms(10), now));
+            stats.presented(now, ms(1), false, &[], Some(ms(8)), false);
+        }
+        late.unwrap().store(42, Ordering::Release);
+        let captured = &stats.slow_staged[0].history;
+        assert_eq!(captured.each_ref().map(|s| s.frame), [4, 3, 2, 1]);
+        assert_eq!(captured[0].pending_copies, 1);
+        assert_eq!(captured[2].copy.load(Ordering::Acquire), 42);
+        assert!(stats.history.iter().all(|s| s.copy.load(Ordering::Acquire) == 7));
     }
 
     #[test]
