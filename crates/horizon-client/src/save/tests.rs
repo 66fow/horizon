@@ -1497,6 +1497,9 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
         biomes: Arc::new(biomes),
     });
     let mut sampler = SavedLodSampler {
+        seen: generator.save.far_changes().end(),
+        hanging: crate::lod::HangingStates::new(generator.registry.registry),
+        stop: Arc::default(),
         generator,
         inner: Box::new(SavedOnly(Vec::new())),
         cache: Default::default(),
@@ -1545,6 +1548,72 @@ fn saved_far_surface_reads_builds_and_water_without_gameplay_chunks() {
     }
     drop((save, sampler, nether));
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn far_light_inherits_only_sky_and_keeps_block_light_at_section_edges() {
+    let layout = ColumnLayout::new(-16, 48).unwrap();
+    let mut sky = vec![0x45; 2048];
+    sky[..128].fill(0x37);
+    let mut block = vec![0u8; 2048];
+    block[0] = 0xb9;
+    let source = Tag::compound([
+        ("SkyLight", Tag::ByteArray(sky)),
+        ("BlockLight", Tag::ByteArray(block)),
+    ]);
+    let sections = [(0, &source)];
+    let light = lod_light_layers(&sections, layout, true);
+    assert_eq!(&light[..4], &[0x70, 0x30, 0x70, 0x30]);
+    assert_eq!(&light[4096..4100], &[0x79, 0x3b, 0x70, 0x30]);
+    assert_eq!(&light[4352..4354], &[0x50, 0x40]);
+    assert_eq!(&light[8192..8194], &[0xf0, 0xf0]);
+    assert_eq!(lod_face_light(&light, 1, 15, 0), 0xb070);
+    let dark = lod_light_layers(&sections, layout, false);
+    assert_eq!(lod_face_light(&dark, 1, 15, 0), 0xb000);
+    assert_eq!(lod_face_light(&dark, 1, 14, 0), 0);
+}
+
+#[test]
+fn far_light_rows_match_every_face_including_chunk_edges() {
+    let mut seed = 2785u32;
+    let light: Vec<u8> = (0..3 * 4096)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    for section in 0..3 {
+        let mut faces = [0; 4096];
+        lod_face_section(&light, section * 4096, &mut faces);
+        for (p, face) in faces.into_iter().enumerate() {
+            let v = u16::from(face);
+            assert_eq!(
+                (v & 0xf0) | (v << 12),
+                lod_face_light(&light, p % 16, section * 16 + p / 256, p / 16 % 16),
+                "section {section}, block {p}"
+            );
+        }
+    }
+}
+
+#[test]
+fn far_palette_words_handle_padding_and_partial_last_word() {
+    for bits in 4..=12 {
+        let mask = (1usize << bits) - 1;
+        let mut words = vec![0i64; 4096usize.div_ceil(64 / bits)];
+        let mut expected = [0; 4096];
+        for (i, v) in expected.iter_mut().enumerate() {
+            *v = ((i * 83 + 7) & mask) as u16;
+            words[i / (64 / bits)] |= i64::from(*v) << ((i % (64 / bits)) * bits);
+        }
+        let states = Tag::compound([
+            ("palette", Tag::List(vec![Tag::Byte(0); mask + 1])),
+            ("data", Tag::LongArray(words)),
+        ]);
+        let mut out = [0; 4096];
+        assert_eq!(lod_palette_indices(&states, &mut out, 4), Some(mask + 1));
+        assert_eq!(out, expected);
+    }
 }
 
 #[test]
