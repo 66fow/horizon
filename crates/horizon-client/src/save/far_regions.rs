@@ -6,7 +6,8 @@
 //! game plays in out of it. It opened the region file for each chunk
 //! instead, which reads the file's 8 KiB header for a record about as long
 //! (#6386: tens of gigabytes read under a far view). The header is kept
-//! here, one a region, and a far read opens the file for the record alone.
+//! here, one a region. A small pool of read-only handles serves repeated
+//! requests without reopening the file for every chunk.
 //!
 //! A kept header is only good until the region is written: a write moves the
 //! chunk and frees its old sectors, which the next chunk written can take
@@ -14,26 +15,31 @@
 //! writer goes through (`writing`), and a far read uses a kept header only
 //! where the stamp says that nothing was written since it was read.
 use super::*;
-use horizon_world::region::RegionHeader;
+use horizon_world::region::{RegionHeader, RegionReader};
 use std::time::{Duration, Instant};
 
 /// How long a far read trusts a kept header that this process did not write
 /// under: what another program saved shows in the far view this long after.
 const HEADER_TTL: Duration = Duration::from_secs(10);
-/// The kept headers (8 KiB each) past which the ones too old to be used
-/// again are dropped.
-const KEPT_HEADERS: usize = 256;
+/// Maximum kept headers (8 KiB each), including recently absent regions.
+const KEPT_HEADERS: usize = if cfg!(target_os = "ios") { 64 } else { 256 };
+/// Each active read also owns one handle until its record is fetched,
+/// before any inflation or decoding.
+const IDLE_READERS: usize = if cfg!(target_os = "ios") { 4 } else { 32 };
 
 /// A region file's header, `None` without the file, as of `checked` and read
 /// while the region's write stamp was `written`.
 struct FarRegion {
     checked: Instant,
     written: u64,
-    header: Option<Arc<RegionHeader>>,
+    header: Arc<std::sync::OnceLock<Option<Arc<RegionHeader>>>>,
 }
 
 #[derive(Default)]
-pub(super) struct FarRegions(Mutex<crate::fast_hash::FxHashMap<(i32, i32), FarRegion>>);
+pub(super) struct FarRegions {
+    headers: Mutex<crate::fast_hash::FxHashMap<(i32, i32), FarRegion>>,
+    idle: Mutex<std::collections::VecDeque<RegionReader>>,
+}
 
 /// The writer at work on a region, from `writing` until it is dropped.
 pub(super) struct Writing<'a>(&'a RegionCache, (i32, i32));
@@ -59,6 +65,17 @@ impl Drop for Writing<'_> {
 }
 
 impl FarRegions {
+    /// Drops all kept 8 KiB region headers and shrinks backing storage.
+    pub(super) fn clear(&self) {
+        if let Ok(mut regions) = self.headers.lock() {
+            regions.clear();
+            regions.shrink_to_fit();
+        }
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.clear();
+        }
+    }
+
     /// The chunk's record at the place the region's kept header gives it. The
     /// header is read from `path` where none is kept, or the kept one is
     /// older than `HEADER_TTL` or was read under another stamp than `written`.
@@ -69,8 +86,51 @@ impl FarRegions {
         path: impl FnOnce() -> PathBuf,
     ) -> Option<ChunkRecord> {
         let region = (chunk.x >> 5, chunk.z >> 5);
-        let header = {
-            let mut regions = self.0.lock().unwrap();
+        let header = self.header(region, written, path)?;
+        header.timestamp(chunk)?;
+        let reader = {
+            let mut idle = self.idle.lock().ok()?;
+            idle.iter()
+                .position(|reader| reader.matches(&header))
+                .and_then(|i| idle.remove(i))
+        };
+        // Concurrent readers may work on the same region using independent
+        // file positions. Do not hold the pool lock over disk access.
+        let mut reader = reader.or_else(|| RegionReader::open(&header).ok())?;
+        let result = reader.read_chunk(chunk).ok()?;
+        let evicted = {
+            // A concurrent clear or replacement retires the snapshot.
+            // Never put its last open reader back after that point.
+            let headers = self.headers.lock().ok()?;
+            if !headers
+                .get(&region)
+                .and_then(|kept| kept.header.get())
+                .and_then(Option::as_ref)
+                .is_some_and(|current| reader.matches(current))
+            {
+                return result;
+            }
+            let mut idle = self.idle.lock().ok()?;
+            idle.push_front(reader);
+            if idle.len() > IDLE_READERS {
+                idle.pop_back()
+            } else {
+                None
+            }
+        };
+        drop(evicted);
+        result
+    }
+
+    /// The region's kept header, read again as `read` says.
+    fn header(
+        &self,
+        region: (i32, i32),
+        written: u64,
+        path: impl FnOnce() -> PathBuf,
+    ) -> Option<Arc<RegionHeader>> {
+        let slot = {
+            let mut regions = self.headers.lock().unwrap();
             match regions.get(&region) {
                 Some(kept) if kept.written == written && kept.checked.elapsed() < HEADER_TTL => {
                     kept.header.clone()
@@ -78,8 +138,17 @@ impl FarRegions {
                 _ => {
                     if regions.len() >= KEPT_HEADERS {
                         regions.retain(|_, kept| kept.checked.elapsed() < HEADER_TTL);
+                        if regions.len() >= KEPT_HEADERS
+                            && !regions.contains_key(&region)
+                            && let Some(&oldest) = regions
+                                .iter()
+                                .min_by_key(|(_, kept)| kept.checked)
+                                .map(|(key, _)| key)
+                        {
+                            regions.remove(&oldest);
+                        }
                     }
-                    let header = RegionHeader::read(path()).ok().map(Arc::new);
+                    let header = Arc::new(std::sync::OnceLock::new());
                     let kept = FarRegion {
                         checked: Instant::now(),
                         written,
@@ -90,11 +159,103 @@ impl FarRegions {
                 }
             }
         };
-        header?.read_chunk(chunk).ok()?
+        // Opening an unrelated region on a slow disk must not serialize
+        // the whole sampling pool. A new write stamp gets its own slot,
+        // so an old reader can never fill the replacement slot.
+        slot.get_or_init(|| RegionHeader::read(path()).ok().map(Arc::new))
+            .clone()
     }
 }
 
 impl SaveDir {
+    /// A quadrant of one header, read under a single write stamp. Zero
+    /// means unknown, including pending changes and undated records.
+    pub(super) fn far_footprint(&self, x: i32, z: i32) -> Option<[u32; 256]> {
+        if self.backend.is_some() || (x | z) & 15 != 0 {
+            return None;
+        }
+        let region = (x >> 5, z >> 5);
+        let stamp = || {
+            let cache = self.regions.lock().ok()?;
+            Some(cache.written.get(&region).copied().unwrap_or(0))
+        };
+        let before = stamp()?;
+        if before & 1 == 1 {
+            return None;
+        }
+        let header = self.far_regions.header(region, before, || {
+            self.region_path("region", region.0, region.1)
+        })?;
+        let mut revisions = std::array::from_fn(|i| {
+            header
+                .timestamp(ChunkPos::new(x + i as i32 % 16, z + i as i32 / 16))
+                .unwrap_or(0)
+        });
+        {
+            let pending = self.pending.lock().ok()?;
+            if !pending.is_empty() {
+                for (i, revision) in revisions.iter_mut().enumerate() {
+                    if pending.contains_key(&(Folder::Region, x + i as i32 % 16, z + i as i32 / 16))
+                    {
+                        *revision = 0;
+                    }
+                }
+            }
+        }
+        (stamp()? == before).then_some(revisions)
+    }
+
+    /// One bit per saved chunk under a region-aligned far tile. A coarse
+    /// tile can cover 256 absent chunks. Check the header and write stamps
+    /// once for the tile instead of taking the save locks for every cell.
+    /// On a racing write, or for a custom backend, use the normal readers.
+    pub(super) fn far_presence(&self, x: i32, z: i32, side: i32) -> Option<[u16; 16]> {
+        if self.backend.is_some()
+            || !(1..=16).contains(&side)
+            || (x & 31) + side > 32
+            || (z & 31) + side > 32
+        {
+            return None;
+        }
+        let region = (x >> 5, z >> 5);
+        let stamp = || {
+            let cache = self.regions.lock().ok()?;
+            Some(cache.written.get(&region).copied().unwrap_or(0))
+        };
+        let before = stamp()?;
+        if before & 1 == 1 {
+            return None;
+        }
+        let header = self.far_regions.header(region, before, || {
+            self.region_path("region", region.0, region.1)
+        });
+        let mut rows = [0; 16];
+        if let Some(header) = header {
+            for dz in 0..side {
+                for dx in 0..side {
+                    if header.timestamp(ChunkPos::new(x + dx, z + dz)).is_some() {
+                        rows[dz as usize] |= 1 << dx;
+                    }
+                }
+            }
+        }
+        // A pending change is visible even if the file has no header yet.
+        // A delete still needs the normal reader to prefer the pending value.
+        {
+            let pending = self.pending.lock().ok()?;
+            if !pending.is_empty() {
+                for dz in 0..side {
+                    for dx in 0..side {
+                        if pending.contains_key(&(Folder::Region, x + dx, z + dz)) {
+                            rows[dz as usize] |= 1 << dx;
+                        }
+                    }
+                }
+            }
+        }
+        (stamp()? == before).then_some(rows)
+    }
+
     /// The saved chunk `x z` for a far reader, brought to the current
     /// version: its queued write, else its record in the region file. `None`
     /// for a chunk not saved, without opening a file where there is none.
@@ -111,6 +272,26 @@ impl SaveDir {
         let mut root = self.far_region_record(x, z)?;
         self.upgrade_record(Folder::Region, &mut root).ok()?;
         Some(root)
+    }
+
+    /// When chunk `x z`'s region record was written, as a far read finds it;
+    /// None while its region is being written, or for a chunk not saved.
+    pub(super) fn far_timestamp(&self, x: i32, z: i32) -> Option<u32> {
+        let region = (x >> 5, z >> 5);
+        let stamp = || {
+            let cache = self.regions.lock().ok()?;
+            Some(cache.written.get(&region).copied().unwrap_or(0))
+        };
+        let before = stamp()?;
+        if before & 1 == 1 {
+            return None;
+        }
+        let path = || self.region_path("region", region.0, region.1);
+        let timestamp = self
+            .far_regions
+            .header(region, before, path)?
+            .timestamp(ChunkPos::new(x, z));
+        (stamp()? == before).then_some(timestamp).flatten()
     }
 
     fn far_region_record(&self, x: i32, z: i32) -> Option<NamedTag> {
@@ -168,6 +349,29 @@ mod tests {
         let root = save.far_record(x, z)?;
         let field = |name| number(root.tag.get(name)).unwrap();
         Some((field("xPos"), field("zPos"), field("version")))
+    }
+
+    #[test]
+    fn presence_tracks_negative_regions_writes_and_deletes() {
+        let (dir, save) = save_dir("presence");
+        let read = || save.far_presence(-16, -32, 16);
+        assert_eq!(read(), Some([0; 16]));
+        let (a, b) = ((-16, -32), (-1, -17));
+        write(&save, &[(a, &record(a, 1)), (b, &record(b, 2))]);
+        let mut expected = [0; 16];
+        expected[0] = 1;
+        expected[15] = 1 << 15;
+        assert_eq!(read(), Some(expected));
+        assert!(save.far_presence(-15, -32, 16).is_none());
+        {
+            let _writing = writing(&save.regions, (-1, -1));
+            assert!(read().is_none());
+        }
+        write(&save, &[(b, &Record::Delete)]);
+        expected[15] = 0;
+        assert_eq!(read(), Some(expected));
+        drop(save);
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// The writer puts a chunk in the first free sectors and then frees its
@@ -271,5 +475,88 @@ mod tests {
         assert_eq!(far(&save, a), Some((-7, 40, 200)));
         assert_eq!(far(&save, b), Some((-6, 40, 200)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn far_readers_follow_replaced_regions_and_are_released_on_clear() {
+        let (dir, save) = save_dir("replace-reader");
+        let at = (6, -20);
+        let path = save.region_path("region", 0, -1);
+        write(&save, &[(at, &record(at, 17))]);
+        assert_eq!(far(&save, at), Some((6, -20, 17)));
+        let (other, replacement) = save_dir("new-reader");
+        write(&replacement, &[(at, &record(at, 29))]);
+        let new_path = replacement.region_path("region", 0, -1);
+        drop(replacement);
+        // Simulate a replaced file without relying on timestamp resolution.
+        // Use an isolated reader because a live gameplay writer owns its file.
+        let read = FarRegions::default();
+        let pos = ChunkPos::new(at.0, at.1);
+        let version = |stamp, path: &Path| {
+            let record = read.read(pos, stamp, || path.to_owned()).unwrap();
+            let tag = record.nbt(Limits::default()).unwrap();
+            number(tag.tag.get("version"))
+        };
+        assert_eq!(version(0, &path), Some(17));
+        drop(save);
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        fs::rename(&new_path, &path).unwrap();
+        assert_eq!(version(2, &path), Some(29));
+        read.clear();
+        assert!(read.idle.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn header_io_is_independent_and_each_write_stamp_gets_a_fresh_slot() {
+        let regions = FarRegions::default();
+        let path = || {
+            assert!(regions.headers.try_lock().is_ok());
+            PathBuf::new()
+        };
+        assert!(regions.header((0, 0), 0, path).is_none());
+        assert!(
+            regions
+                .header((0, 0), 0, || panic!("reopened missing header"))
+                .is_none()
+        );
+        let mut refreshed = false;
+        assert!(
+            regions
+                .header((0, 0), 2, || {
+                    refreshed = true;
+                    path()
+                })
+                .is_none()
+        );
+        assert!(refreshed);
+        for i in 1..=(KEPT_HEADERS * 2) {
+            assert!(regions.header((-(i as i32), 17), 0, path).is_none());
+        }
+        assert!(regions.headers.lock().unwrap().len() <= KEPT_HEADERS);
+    }
+
+    #[test]
+    fn clear_empties_and_shrinks_kept_headers() {
+        let regions = FarRegions::default();
+        {
+            let mut guard = regions.headers.lock().unwrap();
+            for i in 0..64 {
+                guard.insert(
+                    (i, 0),
+                    FarRegion {
+                        checked: Instant::now(),
+                        written: 0,
+                        header: Default::default(),
+                    },
+                );
+            }
+            assert!(guard.capacity() >= 64);
+        }
+        regions.clear();
+        let guard = regions.headers.lock().unwrap();
+        assert!(guard.is_empty());
+        assert_eq!(guard.capacity(), 0);
     }
 }
