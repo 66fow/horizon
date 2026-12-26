@@ -2,8 +2,6 @@
 //! takes over (`App`), and the checks a start makes first: missing or damaged prepared files,
 //! an unclean last exit, a fullscreen the window system could not show.
 use super::*;
-#[cfg(target_os = "ios")]
-use winit::platform::ios::WindowExtIOS;
 #[path = "loading_screen/app_hook.rs"]
 pub(in crate::game) mod app_hook;
 use app_hook::GameApp;
@@ -143,90 +141,63 @@ impl Loading {
             horizon_threads::system_menu::suppress(hwnd);
         }
         drop(window_step);
-        #[cfg(target_os = "ios")]
-        {
-            let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-            self.window = Some(window.clone());
-            if !offscreen {
-                self.update_boot_console();
-            }
-            // Keep the window responsive while resources load. Building a boot renderer here
-            // duplicates the title renderer built when the UI bundle arrives, and its pipelines
-            // are discarded before the title can be shown.
-        }
-        #[cfg(not(target_os = "ios"))]
-        {
-            // The renderer takes seconds to build and winit's window sits white
-            // until the first frame presents, so paint the boot screen on it and
-            // keep repainting it as the console's lines arrive; the wgpu frames
-            // redraw the same design when they start. GDI is unsafe:
-            // horizon-threads holds it (this crate forbids unsafe code).
-            #[cfg(target_os = "windows")]
-            // In the fonts given to `menu_style`; with none, the window stays as it is.
-            let boot_paint_stop = hwnd(&window)
-                .zip(horizon_client::menu_style::get().fonts)
-                .map(|(hwnd, fonts)| {
-                    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let repaint_stop = stop.clone();
-                    std::thread::spawn(move || {
-                        while !repaint_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                            horizon_threads::boot_paint::paint(
-                                hwnd,
-                                fonts.semibold,
-                                fonts.mono,
-                                &horizon_client::logging::recent_lines(),
-                            );
-                            std::thread::sleep(std::time::Duration::from_millis(300));
-                        }
-                    });
-                    stop
-                });
-            let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-            let boot_step = startup::step("renderer.boot");
-            match loading_renderer(
-                window.clone(),
-                offscreen,
-                Some(&self.boot),
-                None,
-                None,
-                self.settings.horizon.effective_api(),
-                shader_packs::picked_pack_shape(&self.settings).ray_tracing,
-                self.settings.horizon.ray_tracing,
-            ) {
-                Ok(r) => self.renderer = Some(r),
-                Err(e) => {
-                    #[cfg(target_os = "windows")]
-                    if let Some(stop) = &boot_paint_stop {
-                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        // The renderer takes seconds to build and winit's window sits white
+        // until the first frame presents, so paint the boot screen on it and
+        // keep repainting it as the console's lines arrive; the wgpu frames
+        // redraw the same design when they start. GDI is unsafe:
+        // horizon-threads holds it (this crate forbids unsafe code).
+        #[cfg(target_os = "windows")]
+        // In the fonts given to `menu_style`; with none, the window stays as it is.
+        let boot_paint_stop = hwnd(&window)
+            .zip(horizon_client::menu_style::get().fonts)
+            .map(|(hwnd, fonts)| {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let repaint_stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !repaint_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        horizon_threads::boot_paint::paint(
+                            hwnd,
+                            fonts.semibold,
+                            fonts.mono,
+                            &horizon_client::logging::recent_lines(),
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(300));
                     }
-                    self.error = Some(e);
-                    event_loop.exit();
-                    return;
+                });
+                stop
+            });
+        let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
+        let boot_step = startup::step("renderer.boot");
+        match loading_renderer(
+            window.clone(),
+            offscreen,
+            Some(&self.boot),
+            None,
+            None,
+            self.settings.horizon.effective_api(),
+            shader_packs::picked_pack_shape(&self.settings).ray_tracing,
+            self.settings.horizon.ray_tracing,
+        ) {
+            Ok(r) => self.renderer = Some(r),
+            Err(e) => {
+                #[cfg(target_os = "windows")]
+                if let Some(stop) = &boot_paint_stop {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+                self.error = Some(e);
+                event_loop.exit();
+                return;
             }
-            drop(boot_step);
-            // The wgpu frames take the window over: stop the boot paint thread
-            // before the first one presents.
-            #[cfg(target_os = "windows")]
-            if let Some(stop) = &boot_paint_stop {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+        }
+        drop(boot_step);
+        // The wgpu frames take the window over: stop the boot paint thread
+        // before the first one presents.
+        #[cfg(target_os = "windows")]
+        if let Some(stop) = &boot_paint_stop {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
 
-            self.window = Some(window);
-        }
-    }
-    #[cfg(target_os = "ios")]
-    fn update_boot_console(&self) {
-        if self.options.as_ref().is_some_and(|options| options.offscreen) {
-            return;
-        }
-        let Some(window) = self.window.as_deref() else {
-            return;
-        };
-        let logs = horizon_client::logging::recent_lines();
-        let first = logs.len().saturating_sub(10);
-        let text = format!("Horizon Rust\n\n{}", logs[first..].join("\n"));
-        window.set_boot_console(Some(&text));
+        self.window = Some(window);
     }
     pub(super) fn window_event(
         &mut self,
@@ -327,10 +298,6 @@ impl Loading {
             event_loop.exit();
             return;
         }
-        #[cfg(target_os = "ios")]
-        if self.renderer.is_none() {
-            self.update_boot_console();
-        }
         if let Err(error) = self.poll_menu_resources() {
             self.error = Some(error);
             event_loop.exit();
@@ -387,14 +354,8 @@ impl Loading {
         );
         if let Some(renderer) = &mut self.renderer {
             match renderer.render(&frame) {
-                Ok(true) => {
-                    #[cfg(target_os = "ios")]
-                    if let Some(window) = self.window.as_deref() {
-                        window.set_boot_console(None);
-                    }
-                    if !console && self.gui.is_some() && self.menu.pending.is_none() {
-                        self.title_drawn = true;
-                    }
+                Ok(true) if !console && self.gui.is_some() && self.menu.pending.is_none() => {
+                    self.title_drawn = true;
                 }
                 Ok(_) => {}
                 Err(e) => log::warn!("Horizon: loading screen frame failed: {e}"),
@@ -539,6 +500,13 @@ pub(super) enum App {
     Ready(Box<dyn GameApp<'static>>),
 }
 impl ApplicationHandler for App {
+    #[cfg(target_os = "ios")]
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
+        if let App::Ready(game) = self {
+            game.new_events(event_loop, cause);
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         match self {
             App::Loading(loading) => loading.resumed(event_loop),
