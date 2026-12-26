@@ -2054,14 +2054,20 @@ impl Game<'_> {
     /// meanwhile: `PersistentEntitySectionManager.autoSave` stores them
     /// without `saveAll`'s flush.
     pub(super) fn save_entities(&mut self, wait: bool) -> Result<()> {
+        let mut phases = horizon_client::spans::laps();
         self.spawn_loaded_entities();
         let keys: HashSet<(i32, i32)> = self.world.chunks.keys().copied().collect();
+        phases.lap("autosave_entity_prepare");
         let chunks = self.entity_chunks(&keys, false);
+        phases.lap("autosave_entity_snapshot");
         self.prune_entity_memory();
+        phases.lap("autosave_entity_prune");
         if wait {
             self.save.save_entities(chunks)
         } else {
-            self.save.save_entities_later(chunks)
+            let queued = self.save.save_resident_entities_later(chunks);
+            phases.lap("autosave_entity_queue");
+            queued
         }
     }
     /// Complete a removed vehicle's scoreboard callback at logical removal,
