@@ -986,6 +986,33 @@ pub struct RegionHeader {
     offsets: [u32; 1024],
     timestamps: [u32; 1024],
 }
+
+/// Exclusive read handle for a run of chunks in one header snapshot.
+/// The owner must discard the reader when its snapshot goes stale.
+pub struct RegionReader {
+    header: std::sync::Arc<RegionHeader>,
+    file: Disk,
+}
+
+impl RegionReader {
+    pub fn open(header: &std::sync::Arc<RegionHeader>) -> io::Result<Self> {
+        Ok(Self {
+            header: header.clone(),
+            file: Disk::File(File::open(&header.path)?),
+        })
+    }
+
+    /// Path equality is insufficient after a replacement or a write.
+    pub fn matches(&self, current: &std::sync::Arc<RegionHeader>) -> bool {
+        std::sync::Arc::ptr_eq(&self.header, current)
+    }
+
+    pub fn read_chunk(&mut self, chunk: ChunkPos) -> io::Result<Option<ChunkRecord>> {
+        let i = slot(self.header.position, chunk)?;
+        self.header.read_from(&mut self.file, chunk, i)
+    }
+}
+
 impl RegionHeader {
     pub fn read(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_owned();
@@ -998,6 +1025,12 @@ impl RegionHeader {
             timestamps,
         })
     }
+    /// When the chunk's record was written (seconds since 1970), None for a
+    /// chunk the file doesn't hold.
+    pub fn timestamp(&self, chunk: ChunkPos) -> Option<u32> {
+        let i = slot(self.position, chunk).ok()?;
+        (self.offsets[i] != 0).then_some(self.timestamps[i])
+    }
     /// `RegionFile::read` at the place this header gives the chunk, with the
     /// file opened for this one record.
     pub fn read_chunk(&self, chunk: ChunkPos) -> io::Result<Option<ChunkRecord>> {
@@ -1005,14 +1038,16 @@ impl RegionHeader {
         if self.offsets[i] == 0 {
             return Ok(None);
         }
+        self.read_from(&mut Disk::File(File::open(&self.path)?), chunk, i)
+    }
+    fn read_from(
+        &self,
+        file: &mut Disk,
+        chunk: ChunkPos,
+        i: usize,
+    ) -> io::Result<Option<ChunkRecord>> {
         let directory = self.path.parent().unwrap_or(Path::new("."));
-        read_record(
-            &mut File::open(&self.path)?,
-            directory,
-            chunk,
-            self.offsets[i],
-            self.timestamps[i],
-        )
+        read_record(file, directory, chunk, self.offsets[i], self.timestamps[i])
     }
 }
 
