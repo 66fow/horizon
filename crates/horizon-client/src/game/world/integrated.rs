@@ -184,6 +184,49 @@ impl Drop for Finished {
 /// Work the window hands its server thread (`MinecraftServer.execute`).
 type Task = Box<dyn FnOnce(&mut Game<'_>) + Send>;
 
+type FarSource = Arc<dyn horizon_client::streaming::LodSource>;
+
+/// One outstanding lookup for the current level. A long server tick
+/// must neither hold the window nor turn a late answer into a permanent
+/// absence of distant terrain. Dropping the receiver retires the lookup.
+pub(super) struct LodRequest {
+    dim: Dim,
+    reply: Receiver<Option<FarSource>>,
+    asked: Instant,
+}
+
+impl LodRequest {
+    fn poll(
+        slot: &mut Option<Self>,
+        dim: Dim,
+        ask: impl FnOnce(std::sync::mpsc::SyncSender<Option<FarSource>>),
+    ) -> Option<FarSource> {
+        if let Some(pending) = slot
+            && pending.dim == dim
+        {
+            match pending.reply.try_recv() {
+                Ok(Some(source)) => {
+                    *slot = None;
+                    return Some(source);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                // The level may not have been installed yet. Only a
+                // completed or abandoned request can be asked again.
+                _ if pending.asked.elapsed() < Duration::from_millis(250) => return None,
+                _ => {}
+            }
+        }
+        let (tx, reply) = sync_channel(1);
+        *slot = Some(Self {
+            dim,
+            reply,
+            asked: Instant::now(),
+        });
+        ask(tx);
+        None
+    }
+}
+
 /// The window's handle on its server thread.
 pub(super) struct Integrated {
     flags: Arc<Flags>,
@@ -196,6 +239,22 @@ pub(super) struct Integrated {
     pub rule_registry: Arc<horizon_client::gamerules::RuleRegistry>,
 }
 impl Integrated {
+    pub(super) fn poll_lod_source(
+        &self,
+        dim: Dim,
+        slot: &mut Option<LodRequest>,
+    ) -> Option<FarSource> {
+        if self.stopped() {
+            *slot = None;
+            return None;
+        }
+        LodRequest::poll(slot, dim, |tx| {
+            self.post(move |game| {
+                let _ = tx.send(game.lod_source_in(dim));
+            });
+        })
+    }
+
     /// Queue every change, even if the currently published tree still has the requested state:
     /// an earlier update may be waiting for a busy server thread.
     fn queue_pregen_option(&self, enabled: bool) {
@@ -1695,6 +1754,43 @@ pub(super) fn with_export_clock(test: impl FnOnce(&Integrated)) {
 pub(super) mod tests {
     use super::*;
     use mod_api::prelude::*;
+
+    #[test]
+    fn late_lod_answers_survive_server_stalls_but_never_cross_levels() {
+        struct Source;
+        impl horizon_client::streaming::LodSource for Source {
+            fn sampler(self: Arc<Self>) -> Box<dyn horizon_client::streaming::LodSampler> {
+                unreachable!()
+            }
+        }
+        let source: FarSource = Arc::new(Source);
+        let mut pending = None;
+        let mut server = Vec::new();
+        let poll = |slot: &mut Option<LodRequest>, dim, tasks: &mut Vec<_>| {
+            LodRequest::poll(slot, dim, |tx| tasks.push(tx))
+        };
+        assert!(poll(&mut pending, Dim::Overworld, &mut server).is_none());
+        pending.as_mut().unwrap().asked -= Duration::from_secs(90);
+        for _ in 0..16 {
+            assert!(poll(&mut pending, Dim::Overworld, &mut server).is_none());
+        }
+        assert_eq!(server.len(), 1);
+        assert!(poll(&mut pending, Dim::End, &mut server).is_none());
+        assert!(server.remove(0).send(Some(source.clone())).is_err());
+        server.pop().unwrap().send(None).unwrap();
+        pending.as_mut().unwrap().asked -= Duration::from_secs(1);
+        assert!(poll(&mut pending, Dim::End, &mut server).is_none());
+        pending.as_mut().unwrap().asked -= Duration::from_secs(90);
+        server.pop().unwrap().send(Some(source.clone())).unwrap();
+        assert!(Arc::ptr_eq(
+            &poll(&mut pending, Dim::End, &mut server).unwrap(),
+            &source
+        ));
+        assert!(pending.is_none() && server.is_empty());
+        assert!(poll(&mut pending, Dim::End, &mut server).is_none());
+        drop(pending);
+        assert!(server.pop().unwrap().send(Some(source)).is_err());
+    }
 
     #[test]
     fn failed_server_ticks_record_the_reason_and_request_shutdown() {
