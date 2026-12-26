@@ -678,6 +678,36 @@ impl core::borrow::Borrow<dyn crate::DynTexture> for SurfaceTexture {
 unsafe impl Send for SurfaceTexture {}
 unsafe impl Sync for SurfaceTexture {}
 
+// Scope the stamp to the calling thread's synchronous submit. Reuse the
+// existing Metal fence callback: no device poll or additional command buffer.
+#[cfg(target_os = "ios")]
+type CompletionProbe = (std::time::Instant, Arc<atomic::AtomicU64>);
+
+#[cfg(target_os = "ios")]
+std::thread_local! {
+    static COMPLETION_PROBE: core::cell::Cell<Option<CompletionProbe>> =
+        const { core::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "ios")]
+impl Queue {
+    /// Store elapsed nanoseconds from CPU submission to the Metal callback.
+    /// The caller supplies a fresh stamp: zero means completion not observed.
+    pub fn with_completion_probe<T>(stamp: Arc<atomic::AtomicU64>, submit: impl FnOnce() -> T) -> T {
+        struct Restore<'a>(&'a core::cell::Cell<Option<CompletionProbe>>, Option<CompletionProbe>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1.take());
+            }
+        }
+        COMPLETION_PROBE.with(|probe| {
+            let previous = probe.replace(Some((std::time::Instant::now(), stamp)));
+            let _restore = Restore(probe, previous);
+            submit()
+        })
+    }
+}
+
 impl crate::Queue for Queue {
     type A = Api;
 
@@ -739,7 +769,14 @@ impl crate::Queue for Queue {
 
             let extra_command_buffer = {
                 let fence_sync = Arc::clone(&signal_fence.sync);
+                #[cfg(target_os = "ios")]
+                let probe = COMPLETION_PROBE.with(|probe| probe.take());
                 let block = block2::RcBlock::new(move |_cmd_buf| {
+                    #[cfg(target_os = "ios")]
+                    if let Some((start, stamp)) = &probe {
+                        let ns = start.elapsed().as_nanos() as u64;
+                        stamp.store(ns.max(1), atomic::Ordering::Release);
+                    }
                     *fence_sync.0.lock() = signal_value;
                     fence_sync.1.notify_all();
                 });
