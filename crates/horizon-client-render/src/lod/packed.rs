@@ -5,23 +5,28 @@
 //! voxel column's exposed side, hundreds of blocks wide -- so none of them fits
 //! `mesher::packed`'s record, whose coordinates are a block grid of 16. They
 //! are far more regular than a chunk's quads instead: a rectangle in an
-//! axis-aligned plane, with one colour, one light and one sprite layer across
-//! all four corners, and UVs that `lod::mesh::emit_quad` derives from the
+//! axis-aligned plane, with one tint, one light and one sprite layer across
+//! its corners, and UVs that `lod::mesh::emit_quad` derives from the
 //! positions. So a record holds what that function was given, and
 //! terrain.wgsl's `far_corner` does what it did:
 //!
-//! - word 0: the colour (RGBA8), the same for all four corners;
+//! - word 0: the brightest corner colour (RGBA8);
 //! - word 1: the sprite layer, and the light in the high half;
-//! - word 2: the plane, the coordinate all four corners share, as an `i32`;
-//! - word 3: the rectangle's low edge along the face's first axis, as an `i32`;
-//! - word 4: its low edge along the second, as an `i32`;
+//! - word 2: the shared plane (signed 24 bits) and both Y fractions.
+//!   Codes 0 to 7 are eighths. Code 8 is the fluid surface, one ninth below
+//!   the next integer, evaluated in the same order as the mesher;
+//! - words 3 and 4: low U and V edges (signed 26 bits each), each with
+//!   two 3-bit corner brightness codes;
 //! - word 5: the plane's axis, whether the corners are reversed, the
 //!   rectangle's width and height, and `FULL` clear.
+//!
+//! Axis 3 is reserved for a vertical plant face, with per-edge height,
+//! exact position corrections and a second sky-light value.
 //!
 //! Nothing here reasons about which record is right for a quad: `pack` builds
 //! one, rebuilds the four vertices from it with the same code the shader
 //! mirrors, and keeps it only if they come back bit for bit. A quad no record
-//! reproduces -- a fractional coordinate, a rectangle too wide, a face whose
+//! reproduces -- an unsupported fraction, a rectangle too wide, a face whose
 //! UVs were scaled down to fit (`lod::mesh::MAX_PIECES`) -- is kept as its four
 //! vertices, exactly as `mesher::packed` keeps one.
 
@@ -50,6 +55,56 @@ pub fn far_packing() -> bool {
 /// splits a face at `MAX_FACE` = 1024 blocks unless it scales its UVs instead,
 /// and a scaled face does not pack, so this is never the binding limit.
 const MAX_EXTENT: i64 = (1 << 11) - 1;
+
+// Levels 5/5, 4/5, 3/5, 2/5 relative to the brightest corner. If all
+// four are shaded the possible ratios also include 3/4, 2/4 and 2/3.
+// Keep the integer arithmetic in sync with terrain.wgsl's far_corner.
+const BRIGHTNESS: [u32; 7] = [255, 204, 153, 102, 191, 128, 170];
+
+fn shaded(color: u32, tone: u16) -> u32 {
+    if tone == 0 {
+        return color;
+    }
+    let step = BRIGHTNESS[tone as usize];
+    let part = |n: u32| ((((color >> n) & 255) * step + 127) / 255) << n;
+    (color & 0xff00_0000) | part(0) | part(8) | part(16)
+}
+
+/// Uncompressed output uses the same rounding even with packing disabled.
+/// The two bits for each corner count its opaque neighbours.
+pub(super) fn corner_colors(color: u32, blocked: u8) -> [u32; 4] {
+    if blocked == 0 {
+        return [color; 4];
+    }
+    let levels = [0, 2, 4, 6].map(|shift| (blocked >> shift) & 3);
+    let common = levels.into_iter().min().unwrap();
+    let brightest = shaded(color, u16::from(common));
+    levels.map(|n| {
+        let code = match (common, n) {
+            (0, _) => u16::from(n),
+            (1, 2) => 4,
+            (1, 3) => 5,
+            (2, 3) => 6,
+            _ => 0,
+        };
+        shaded(brightest, code)
+    })
+}
+
+fn tones(quad: &[TerrainVertex; 4]) -> Option<(u32, u16)> {
+    if quad[1..].iter().all(|v| v.color == quad[0].color) {
+        return Some((quad[0].color, 0));
+    }
+    let base = quad.iter().map(|v| v.color).max()?;
+    let mut codes = 0;
+    for (i, v) in quad.iter().enumerate() {
+        if v.color != base {
+            let code = (1..=6).find(|&code| shaded(base, code) == v.color)?;
+            codes |= code << (i * 3);
+        }
+    }
+    Some((base, codes))
+}
 
 /// Which axis a face's plane lies on, and what `lod::mesh::emit_quad` makes of
 /// the other two. The names are that function's: `u` is the rectangle's first
@@ -89,6 +144,8 @@ struct Face {
     /// and East (that function's `points.reverse()`).
     reversed: bool,
     plane: i32,
+    /// Fraction codes at the lower and upper Y coordinates.
+    fractions: [u8; 2],
     u0: i32,
     v0: i32,
     du: u32,
@@ -96,6 +153,7 @@ struct Face {
     layer: u16,
     light: u16,
     color: u32,
+    tones: u16,
 }
 
 impl Face {
@@ -104,9 +162,22 @@ impl Face {
     /// mirrors: the two have to agree, and `a_record_rebuilds_what_the_mesher_
     /// emitted` is what holds them to it.
     fn vertices(self) -> [TerrainVertex; 4] {
-        let (p, u0, v0) = (self.plane as f32, self.u0 as f32, self.v0 as f32);
+        let (mut p, u0, mut v0) = (self.plane as f32, self.u0 as f32, self.v0 as f32);
         let u1 = u0 + self.du as f32;
-        let v1 = v0 + self.dv as f32;
+        let mut v1 = v0 + self.dv as f32;
+        let height = |floor: f32, code: u8| {
+            if code == 8 {
+                (floor + 1.0) - 1.0 / 9.0
+            } else {
+                floor + f32::from(code) * 0.125
+            }
+        };
+        if self.axis == Axis::Y {
+            p = height(p, self.fractions[0]);
+        } else {
+            v0 = height(v0, self.fractions[0]);
+            v1 = height(v1, self.fractions[1]);
+        }
         let mut points = match self.axis {
             Axis::Y => [[u0, p, v1], [u1, p, v1], [u1, p, v0], [u0, p, v0]],
             Axis::Z => [[u0, v1, p], [u1, v1, p], [u1, v0, p], [u0, v0, p]],
@@ -127,12 +198,12 @@ impl Face {
                 .floor()
         });
         let mut out = [TerrainVertex::tiled([0.0; 3], [0.0; 2], 0, 0, 0); 4];
-        for ((to, pos), uv) in out.iter_mut().zip(points).zip(uvs) {
+        for (i, ((to, pos), uv)) in out.iter_mut().zip(points).zip(uvs).enumerate() {
             *to = TerrainVertex::tiled(
                 pos,
                 [uv[0] - corner[0], uv[1] - corner[1]],
                 self.layer,
-                self.color,
+                shaded(self.color, (self.tones >> (3 * i)) & 7),
                 self.light,
             );
         }
@@ -143,9 +214,11 @@ impl Face {
         [
             self.color,
             u32::from(self.layer) | u32::from(self.light) << 16,
-            self.plane as u32,
-            self.u0 as u32,
-            self.v0 as u32,
+            (self.plane as u32 & 0x00ff_ffff)
+                | u32::from(self.fractions[0]) << 24
+                | u32::from(self.fractions[1]) << 28,
+            (self.u0 as u32 & 0x03ff_ffff) | (u32::from(self.tones) & 63) << 26,
+            (self.v0 as u32 & 0x03ff_ffff) | u32::from(self.tones >> 6) << 26,
             self.axis.bits() | u32::from(self.reversed) << 2 | self.du << 3 | self.dv << 14,
         ]
     }
@@ -160,9 +233,11 @@ impl Face {
         Some(Self {
             axis: Axis::from_bits(w[5] & 3)?,
             reversed: (w[5] >> 2) & 1 != 0,
-            plane: w[2] as i32,
-            u0: w[3] as i32,
-            v0: w[4] as i32,
+            plane: (w[2] << 8) as i32 >> 8,
+            fractions: [((w[2] >> 24) & 15) as u8, (w[2] >> 28) as u8],
+            u0: ((w[3] << 6) as i32) >> 6,
+            v0: ((w[4] << 6) as i32) >> 6,
+            tones: ((w[3] >> 26) | ((w[4] >> 26) << 6)) as u16,
             du: (w[5] >> 3) & 0x7ff,
             dv: (w[5] >> 14) & 0x7ff,
             layer: w[1] as u16,
@@ -178,25 +253,131 @@ fn whole(v: f32) -> Option<i32> {
         .then_some(v as i32)
 }
 
+// Diagonal grass and the axial planes of seagrass use the same UV winding.
+fn cutout_extent(shape: u32, height: f32) -> [f32; 3] {
+    match shape {
+        1 => [0., height, 1.],
+        2 => [1., height, 0.],
+        _ => [0.9, height, 0.9],
+    }
+}
+
+// Keep the lesser coordinates verbatim. Adding the width of a cross or
+// the integer height may round differently from the model's displacement.
+// The signed differences between float bit patterns correct that rounding.
+// Custom models and unrepresentable deltas take the ordinary vertex path.
+fn cutout(quad: &[TerrainVertex; 4]) -> Option<[u32; 6]> {
+    let (a, b) = (quad[0], quad[2]);
+    let lo = [0, 1, 2].map(|i| a.pos[i].min(b.pos[i]));
+    let height = (a.pos[1] - b.pos[1]).round() as u32;
+    if !(1..=32).contains(&height) || !lo.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let shape = if a.pos[0] == b.pos[0] {
+        1
+    } else if a.pos[2] == b.pos[2] {
+        2
+    } else {
+        0
+    };
+    let width = cutout_extent(shape, height as f32);
+    let [x, y, z] = [0, 1, 2].map(|i| {
+        let hi = a.pos[i].max(b.pos[i]).to_bits();
+        hi.wrapping_sub((lo[i] + width[i]).to_bits())
+    });
+    // Bits 0..2 select cutouts, 2..4 the first corner, 4..20
+    // correct the three deltas, 20..25 store height minus one
+    // and 25..29 the sky light at the foot of a submerged stem.
+    // Bits 29..31 select the shape. Bit 31 remains the FULL spill flag.
+    let flags = 3
+        | (u32::from(a.pos[0] > b.pos[0]) << 2)
+        | (u32::from(a.pos[2] > b.pos[2]) << 3)
+        | ((x & 15) << 4)
+        | ((y & 255) << 8)
+        | ((z & 15) << 16)
+        | ((height - 1) << 20)
+        | ((u32::from(b.light) & 0xf0) << 21)
+        | (shape << 29);
+    let words = [
+        a.color,
+        u32::from(a.layer) | (u32::from(a.light) << 16),
+        lo[0].to_bits(),
+        lo[1].to_bits(),
+        lo[2].to_bits(),
+        flags,
+    ];
+    (bytemuck::cast::<_, [[u32; 6]; 4]>(cutout_vertices(words))
+        == bytemuck::cast::<_, [[u32; 6]; 4]>(*quad))
+    .then_some(words)
+}
+
+fn cutout_vertices(words: [u32; 6]) -> [TerrainVertex; 4] {
+    let [color, style, x, y, z, flags] = words;
+    let lo = [x, y, z].map(f32::from_bits);
+    let height = (((flags >> 20) & 31) + 1) as f32;
+    let width = cutout_extent((flags >> 29) & 3, height);
+    let correction = [
+        (flags << 24) as i32 >> 28,
+        (flags << 16) as i32 >> 24,
+        (flags << 12) as i32 >> 28,
+    ];
+    let hi = [0, 1, 2].map(|i| {
+        f32::from_bits(
+            (lo[i] + width[i])
+                .to_bits()
+                .wrapping_add_signed(correction[i]),
+        )
+    });
+    let light = (style >> 16) as u16;
+    let foot = (light & !0xf0) | (((flags >> 21) as u16) & 0xf0);
+    std::array::from_fn(|i| {
+        let right = i >= 2;
+        let bottom = matches!(i, 1 | 2);
+        let high = [right ^ (flags & 4 != 0), !bottom, right ^ (flags & 8 != 0)];
+        let pos = [0, 1, 2].map(|k| if high[k] { hi[k] } else { lo[k] });
+        let uv = [
+            if right { 1. } else { 0. },
+            if bottom { height } else { 0. },
+        ];
+        TerrainVertex::tiled(
+            pos,
+            uv,
+            style as u16,
+            color,
+            if bottom { foot } else { light },
+        )
+    })
+}
+
 /// `quad`'s record, if one gives back its four vertices exactly.
 pub fn pack(quad: &[TerrainVertex; 4]) -> Option<[u32; 6]> {
     let first = quad[0];
-    // One colour, one light and one layer across the four corners, which is
-    // what lets a record hold them once.
+    // Both windings of a terrain rectangle start on a horizontal edge.
+    if first.pos[1] != quad[1].pos[1] {
+        return cutout(quad);
+    }
+    // Light and layer are shared. A tint may vary in brightness.
     if quad
         .iter()
-        .any(|v| (v.color, v.light, v.layer) != (first.color, first.light, first.layer))
+        .any(|v| (v.light, v.layer) != (first.light, first.layer))
     {
         return None;
     }
+    let (color, tones) = tones(quad)?;
     let lo = [0, 1, 2].map(|k| quad.iter().map(|v| v.pos[k]).fold(f32::INFINITY, f32::min));
     let hi = [0, 1, 2].map(|k| {
         quad.iter()
             .map(|v| v.pos[k])
             .fold(f32::NEG_INFINITY, f32::max)
     });
-    // Every axis and winding the mesher can have emitted; the round trip below
-    // says which one it was, so nothing here has to work it out.
+    let fractions = [lo[1], hi[1]].map(|y| {
+        let part = y - y.floor();
+        if part > 0.875 { 8 } else { (part * 8.0) as u8 }
+    });
+    let integer = |point: [f32; 3], axis| {
+        let value: f32 = point[axis];
+        whole(if axis == 1 { value.floor() } else { value })
+    };
     for axis in Axis::ALL {
         let (plane, u, v) = match axis {
             Axis::Y => (1, 0, 2),
@@ -206,38 +387,43 @@ pub fn pack(quad: &[TerrainVertex; 4]) -> Option<[u32; 6]> {
         if lo[plane] != hi[plane] {
             continue;
         }
-        let (Some(plane), Some(u0), Some(v0)) = (whole(lo[plane]), whole(lo[u]), whole(lo[v]))
+        let (Some(plane), Some(u0), Some(v0)) =
+            (integer(lo, plane), integer(lo, u), integer(lo, v))
         else {
             continue;
         };
-        let (Some(u1), Some(v1)) = (whole(hi[u]), whole(hi[v])) else {
+        let (Some(u1), Some(v1)) = (integer(hi, u), integer(hi, v)) else {
             continue;
         };
         let (du, dv) = (i64::from(u1 - u0), i64::from(v1 - v0));
         if du > MAX_EXTENT || dv > MAX_EXTENT {
             continue;
         }
-        for reversed in [false, true] {
-            let face = Face {
-                axis,
-                reversed,
-                plane,
-                u0,
-                v0,
-                du: du as u32,
-                dv: dv as u32,
-                layer: first.layer,
-                light: first.light,
-                color: first.color,
-            };
-            let words = face.words();
-            // The record is kept only where it gives the quad back exactly, so
-            // a quad this layout cannot hold is spilled rather than altered.
-            if bytemuck::cast::<_, [[u32; 6]; 4]>(face.vertices())
-                == bytemuck::cast::<_, [[u32; 6]; 4]>(*quad)
-            {
-                return Some(words);
-            }
+        // The first corner is always at the upper V bound unless reversed.
+        // Only reconstruct the winding that can match. The bit comparison
+        // below still catches malformed, scaled or unrepresentable faces.
+        let reversed = quad[0].pos[v] == lo[v];
+        let face = Face {
+            axis,
+            reversed,
+            plane,
+            fractions,
+            u0,
+            v0,
+            du: du as u32,
+            dv: dv as u32,
+            layer: first.layer,
+            light: first.light,
+            color,
+            tones,
+        };
+        let words = face.words();
+        // The record is kept only where it gives the quad back exactly, so
+        // a quad this layout cannot hold is spilled rather than altered.
+        if bytemuck::cast::<_, [[u32; 6]; 4]>(face.vertices())
+            == bytemuck::cast::<_, [[u32; 6]; 4]>(*quad)
+        {
+            return Some(words);
         }
     }
     None
@@ -248,7 +434,11 @@ pub fn pack(quad: &[TerrainVertex; 4]) -> Option<[u32; 6]> {
 /// and `lod::mesh` to each other.
 #[cfg(test)]
 pub fn corners(words: [u32; 6]) -> Option<[TerrainVertex; 4]> {
-    Face::from_words(words).map(Face::vertices)
+    if words[5] & (FULL | 3) == 3 {
+        Some(cutout_vertices(words))
+    } else {
+        Face::from_words(words).map(Face::vertices)
+    }
 }
 
 /// Lays a far tile's solid quads out compactly in `mesh.packed`, where the
@@ -286,6 +476,7 @@ mod tests {
             axis: Axis::Y,
             reversed: false,
             plane: 71,
+            fractions: [0; 2],
             u0: -48,
             v0: 112,
             du: 16,
@@ -293,6 +484,91 @@ mod tests {
             layer: 3,
             light: 0xF0F0,
             color: 0xFF_80_40_20,
+            tones: 0,
+        }
+    }
+
+    #[test]
+    fn crossed_cutout_keeps_rounded_positions_repeated_uvs_and_separate_sky() {
+        for winding in 0..4 {
+            for base in [-48., -1., 0., 71., 282.] {
+                for height in [1., 7., 32.] {
+                    let mut quad = std::array::from_fn(|i| {
+                        let right = i >= 2;
+                        let foot = matches!(i, 1 | 2);
+                        let x = if right ^ (winding & 1 != 0) {
+                            0.95
+                        } else {
+                            0.05
+                        };
+                        let z = if right ^ (winding & 2 != 0) {
+                            0.95
+                        } else {
+                            0.05
+                        };
+                        let pos = [
+                            (x + 1.) + 0.21666667,
+                            (base + if foot { 0. } else { height }) - 0.12,
+                            z - 0.15,
+                        ];
+                        let uv = [if right { 1. } else { 0. }, if foot { height } else { 0. }];
+                        TerrainVertex::tiled(
+                            pos,
+                            uv,
+                            202,
+                            0x9acc_0110,
+                            if foot { 0xb010 } else { 0xb0f0 },
+                        )
+                    });
+                    let record = pack(&quad).unwrap();
+                    assert_eq!(record[5] & 3, 3);
+                    assert_eq!(words_of(corners(record).unwrap()), words_of(quad));
+                    quad[1].pos[0] += 0.0001;
+                    assert!(
+                        pack(&quad).is_none(),
+                        "a custom model must retain its four vertices"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seagrass_planes_keep_their_quarter_block_offsets_and_winding() {
+        for n in 0..8 {
+            let q = std::array::from_fn(|i| {
+                let right = i >= 2;
+                let bottom = matches!(i, 1 | 2);
+                let across = if right ^ (n & 1 != 0) { 1. } else { 0. };
+                let plane = if n & 2 != 0 { 0.25 } else { 0.75 };
+                let [x, z] = if n & 4 == 0 {
+                    [plane, across]
+                } else {
+                    [across, plane]
+                };
+                let pos = [x, if bottom { -2. } else { -1. }, z];
+                let uv = [if right { 1. } else { 0. }, if bottom { 1. } else { 0. }];
+                TerrainVertex::tiled(pos, uv, 16, 0x7f89_ffff, 0x0080)
+            });
+            let record = pack(&q).unwrap();
+            assert_eq!(record[5] & FULL, 0);
+            assert_eq!(words_of(corners(record).unwrap()), words_of(q));
+        }
+    }
+
+    #[test]
+    fn every_corner_combination_round_trips_without_losing_negative_u_or_hdr() {
+        for mask in 0..=u8::MAX {
+            for u0 in [-524288, -1, 0, 524256] {
+                let mut quad = Face { u0, ..face() }.vertices();
+                let colors = corner_colors(0x49_13_7e_ba, mask);
+                for (vertex, color) in quad.iter_mut().zip(colors) {
+                    assert_eq!(color >> 24, 0x49);
+                    vertex.color = color;
+                }
+                let record = pack(&quad).expect("a shaded rectangle fits one slot");
+                assert_eq!(words_of(corners(record).unwrap()), words_of(quad));
+            }
         }
     }
 
@@ -348,8 +624,33 @@ mod tests {
         );
     }
 
-    /// Any quad the mesher could have emitted packs, and unpacks to the very
-    /// vertices it emitted: this is the whole guarantee the layout makes.
+    #[test]
+    fn thin_snow_fluid_and_steps_pack_at_either_sign_of_y() {
+        for axis in Axis::ALL {
+            for reversed in [false, true] {
+                for y in [-65, -1, 0, 123, 319] {
+                    for low in 0..=8 {
+                        for high in 0..=8 {
+                            let q = Face {
+                                axis,
+                                reversed,
+                                plane: y,
+                                v0: y,
+                                dv: 1,
+                                fractions: [low, high],
+                                ..face()
+                            }
+                            .vertices();
+                            let words = pack(&q).unwrap();
+                            assert_eq!(words[5] & FULL, 0);
+                            assert_eq!(words_of(corners(words).unwrap()), words_of(q));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_record_rebuilds_what_the_mesher_emitted() {
         let mut packed = 0;
