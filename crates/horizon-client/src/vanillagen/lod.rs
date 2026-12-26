@@ -10,7 +10,7 @@ use horizon_world::{
     registry::BlockStateId,
     worldgen::{
         decoration_order::vanilla_order,
-        generator::{GenBlockStates, GeneratorError},
+        generator::{GenBlockStates, GeneratorError, LodColumn},
     },
 };
 use std::{
@@ -23,56 +23,101 @@ use std::{
     thread,
 };
 
+mod halo;
 mod islands;
 mod vegetation;
+use halo::Halo;
 use islands::EndIslands;
 use vegetation::Vegetation;
-const CACHE: usize = 1024;
+const CACHE: usize = if cfg!(target_os = "ios") { 128 } else { 1024 };
 /// Chunks waiting for decoration: enough batches to keep every thread busy.
-const REQUESTS: usize = 1024;
+const REQUESTS: usize = if cfg!(target_os = "ios") { 128 } else { 1024 };
 /// Chunks a side a decoration batch emits. Each needs a two-chunk border of
 /// proto chunks, which the batch shares: 4 built four protos per chunk, 8
 /// builds 2.25, and the protos (noise, surface) are most of far decoration.
-const BATCH: i32 = 8;
+const BATCH: i32 = if cfg!(target_os = "ios") { 4 } else { 8 };
 fn batch_origin((x, z): (i32, i32)) -> (i32, i32) {
     (x.div_euclid(BATCH) * BATCH, z.div_euclid(BATCH) * BATCH)
 }
 #[derive(Default)]
 struct Requests {
-    chunks: FxHashSet<(i32, i32)>,
+    chunks: Vec<(i32, i32)>,
     center: [i32; 2],
     /// The batches the decoration threads are working on.
-    current: FxHashSet<(i32, i32)>,
+    current: FxHashMap<(i32, i32), Arc<AtomicBool>>,
     finished: FxHashSet<(i32, i32)>,
 }
 impl Requests {
+    fn start(&mut self, origin: (i32, i32)) -> Arc<AtomicBool> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.chunks.retain(|&key| batch_origin(key) != origin);
+        self.current.insert(origin, cancelled.clone());
+        cancelled
+    }
+
     /// What the far terrain wants built now (`Builder::request`): the chunks
-    /// it draws without their detail, nearest `center` first, as
-    /// `Lod::request_detail` asks for them, without those being built or
+    /// it draws without their detail, in the view order
+    /// `Lod::request_detail` chose, without those being built or
     /// built already. They replace the ones asked for before: what an earlier
     /// request had and this one leaves out is behind the player, out of view,
     /// or under the near chunks. Kept, it was built first, being the nearest,
     /// while the columns ahead waited: flying at 40 blocks a second, two thirds
     /// of the far columns built had been left behind by the time they were.
     fn ask(&mut self, chunks: &[(i32, i32)], center: [i32; 2]) {
-        self.center = center;
-        self.chunks.clear();
-        for &key in chunks {
-            if !self.current.contains(&batch_origin(key)) && !self.finished.contains(&key) {
-                self.chunks.insert(key);
+        // A large jump can leave all workers building the previous view
+        // for seconds. Stop between chunks when the old area is receding
+        // and no longer requested. A turn or normal flight must not keep
+        // restarting the costly two-chunk margin of an active batch.
+        let moved = center[0]
+            .abs_diff(self.center[0])
+            .max(center[1].abs_diff(self.center[1]));
+        if moved >= (2 * BATCH * 16) as u32 {
+            for (&origin, cancel) in &self.current {
+                let mid = (origin.0 + BATCH / 2, origin.1 + BATCH / 2);
+                if distance(mid, center) > distance(mid, self.center)
+                    && !chunks.iter().any(|&key| batch_origin(key) == origin)
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                }
             }
         }
-        if self.chunks.len() > REQUESTS {
-            let mut sorted: Vec<_> = self.chunks.iter().copied().collect();
-            sorted.sort_unstable_by_key(|&key| (distance(key, center), key));
-            self.chunks = sorted.into_iter().take(REQUESTS).collect();
+        self.center = center;
+        self.chunks.clear();
+        // A worker produces the whole batch. Preserve the first request
+        // for each origin so the view's priorities survive a cache miss.
+        let mut queued = FxHashSet::default();
+        for &key in chunks {
+            let origin = batch_origin(key);
+            if !self.current.contains_key(&origin)
+                && !self.finished.contains(&key)
+                && queued.insert(origin)
+            {
+                self.chunks.push(key);
+                if self.chunks.len() >= REQUESTS {
+                    break;
+                }
+            }
         }
     }
 }
 struct Shared {
     requests: Mutex<Requests>,
+    halo: Halo,
+    ready: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     wake: Condvar,
     stop: AtomicBool,
+}
+impl Shared {
+    fn stop(&self) {
+        // A worker checking the condition must never miss the wakeup.
+        let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop.store(true, Ordering::Relaxed);
+        for cancel in requests.current.values() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        drop(requests);
+        self.wake.notify_all();
+    }
 }
 fn distance((x, z): (i32, i32), center: [i32; 2]) -> i64 {
     let dx = i64::from(x * 16 + 8 - center[0]);
@@ -88,6 +133,8 @@ impl Builder {
     fn new(terrain: Arc<VanillaTerrain>, background: bool) -> Self {
         let shared = Arc::new(Shared {
             requests: Mutex::new(Requests::default()),
+            halo: Halo::default(),
+            ready: std::sync::OnceLock::new(),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
         });
@@ -96,7 +143,11 @@ impl Builder {
         // ticks and the frame leave, so more cores can share it: a third of
         // the threads, rounded up (a 4-thread machine's one thread left idle
         // time while the far trees and structures came in).
-        let count = horizon_threads::worker_count().div_ceil(3).clamp(1, 12);
+        let count = if cfg!(target_os = "ios") {
+            1
+        } else {
+            horizon_threads::worker_count().div_ceil(3).clamp(1, 12)
+        };
         let threads = (0..count)
             .map(|_| Self::spawn(terrain.clone(), shared.clone(), tx.clone(), background))
             .collect();
@@ -121,7 +172,7 @@ impl Builder {
                 // A superflat world's far ring is its flat ground (`FlatTerrain::lod_surface`);
                 // a normal overworld rebuilt here would draw hills, oceans and trees.
                 if !terrain.noise_ground() {
-                    worker.stop.store(true, Ordering::Relaxed);
+                    worker.stop();
                     return;
                 }
                 // Structure pieces have mutable one-shot placement flags. Sharing
@@ -135,13 +186,13 @@ impl Builder {
                     Ok(generator) => generator,
                     Err(error) => {
                         log::warn!("Horizon: far decoration unavailable: {error}");
-                        worker.stop.store(true, Ordering::Relaxed);
+                        worker.stop();
                         return;
                     }
                 };
                 let mut state = generator.worker();
                 loop {
-                    let key = {
+                    let (key, cancel, halo) = {
                         let mut requests = worker.requests.lock().unwrap();
                         while requests.chunks.is_empty() && !worker.stop.load(Ordering::Relaxed) {
                             requests = worker.wake.wait(requests).unwrap();
@@ -149,25 +200,37 @@ impl Builder {
                         if worker.stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        let key = *requests
-                            .chunks
-                            .iter()
-                            .min_by_key(|&&key| (distance(key, requests.center), key))
-                            .unwrap();
+                        let key = requests.chunks[0];
                         let origin = batch_origin(key);
-                        requests.chunks.retain(|&key| batch_origin(key) != origin);
-                        requests.current.insert(origin);
-                        origin
+                        let cancel = requests.start(origin);
+                        let halo = worker.halo.for_batch(
+                            origin,
+                            requests
+                                .current
+                                .keys()
+                                .copied()
+                                .chain(requests.chunks.iter().copied().map(batch_origin)),
+                        );
+                        (origin, cancel, halo)
                     };
-                    let result = decorated_batch(&mut state, key, BATCH, &worker.stop, |chunk| {
-                        let pos = chunk.position();
-                        let key = (pos.x, pos.z);
-                        worker.requests.lock().unwrap().finished.insert(key);
-                        let columns = columns(chunk, &terrain.biome_map, &terrain.dimension);
-                        if tx.send((key, columns)).is_err() {
-                            worker.stop.store(true, Ordering::Relaxed);
-                        }
-                    });
+                    let result = decorated_batch(
+                        &mut state,
+                        key,
+                        BATCH,
+                        Some(&halo),
+                        &cancel,
+                        |chunk| {
+                            let pos = chunk.position();
+                            let key = (pos.x, pos.z);
+                            worker.requests.lock().unwrap().finished.insert(key);
+                            let columns = columns(chunk, &terrain.biome_map, &terrain.dimension);
+                            if tx.send((key, columns)).is_err() {
+                                worker.stop();
+                            } else if let Some(ready) = worker.ready.get() {
+                                ready();
+                            }
+                        },
+                    );
                     worker.requests.lock().unwrap().current.remove(&key);
                     match result {
                         Ok(_) => {}
@@ -177,7 +240,7 @@ impl Builder {
                                 key.0,
                                 key.1
                             );
-                            worker.stop.store(true, Ordering::Relaxed);
+                            worker.stop();
                             break;
                         }
                     }
@@ -195,12 +258,7 @@ impl Builder {
 }
 impl Drop for Builder {
     fn drop(&mut self) {
-        // Under the lock the threads check it with: one between its check and
-        // its wait missed the wake, and closing the world waited forever.
-        let requests = self.shared.requests.lock();
-        self.shared.stop.store(true, Ordering::Relaxed);
-        drop(requests);
-        self.shared.wake.notify_all();
+        self.shared.stop();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
@@ -214,20 +272,25 @@ fn decorated_batch(
     worker: &mut GeneratorWorker,
     origin: (i32, i32),
     size: i32,
+    halo: Option<&Halo>,
     stop: &AtomicBool,
     mut emit: impl FnMut(&ProtoChunk),
 ) -> Result<FxHashMap<(i32, i32), ProtoChunk>, GeneratorError> {
     // Each region starts afresh; flags from a previous speculative structure
     // placement must not suppress blocks in this region.
     worker.forget_structure_starts();
+    let halo = halo.filter(|_| size == BATCH);
     let mut chunks = FxHashMap::default();
-    for dx in -2..size + 2 {
-        for dz in -2..size + 2 {
-            if stop.load(Ordering::Relaxed) {
-                return Ok(FxHashMap::default());
+    if halo.is_none() {
+        for dx in -2..size + 2 {
+            for dz in -2..size + 2 {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(FxHashMap::default());
+                }
+                let key = (origin.0 + dx, origin.1 + dz);
+                let chunk = worker.generate_proto(ChunkPos::new(key.0, key.1))?;
+                chunks.insert(key, chunk);
             }
-            let key = (origin.0 + dx, origin.1 + dz);
-            chunks.insert(key, worker.generate_proto(ChunkPos::new(key.0, key.1))?);
         }
     }
     let mut remaining: FxHashMap<_, u8> = (0..size)
@@ -242,6 +305,23 @@ fn decorated_batch(
     {
         if stop.load(Ordering::Relaxed) {
             return Ok(FxHashMap::default());
+        }
+        // A feature sees precisely its 3x3 neighbourhood. Generate the
+        // terrain when that neighbourhood first needs it, keeping the
+        // feature order and all nine writes to every target unchanged.
+        // This lets the centre appear before all 144 protos are ready.
+        if let Some(halo) = halo {
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    let key = (x + dx, z + dz);
+                    if let std::collections::hash_map::Entry::Vacant(entry) = chunks.entry(key) {
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(FxHashMap::default());
+                        }
+                        entry.insert(halo.terrain(worker, key)?);
+                    }
+                }
+            }
         }
         let mut region: [ProtoChunk; 9] = std::array::from_fn(|i| {
             chunks
@@ -278,7 +358,7 @@ fn decorated_region(
     center: (i32, i32),
     stop: &AtomicBool,
 ) -> Result<Option<ProtoChunk>, GeneratorError> {
-    Ok(decorated_batch(worker, center, 1, stop, |_| {})?.remove(&center))
+    Ok(decorated_batch(worker, center, 1, None, stop, |_| {})?.remove(&center))
 }
 fn columns(chunk: &ProtoChunk, biome_map: &[u16], dimension: &str) -> Arc<[Column; 256]> {
     let states = chunk.data().block_states();
@@ -293,34 +373,51 @@ fn columns(chunk: &ProtoChunk, biome_map: &[u16], dimension: &str) -> Arc<[Colum
         let x = (index & 15) as i32;
         let z = (index >> 4) as i32;
         let mut column = Column::default();
-        for y in min..max {
-            let mut state = chunk.block(x, y, z);
+        let mut plant = None;
+        let mut strand = false;
+        // Resolve the state once for a solid, empty or fluid run. Biomes
+        // can change within a run, but only at the four-block quart boundary.
+        let mut emit = |mut state: BlockStateId, mut y: i32, end: i32| {
             let properties = states.get(state);
-            let mut name = registry.state(state).map_or("", |s| s.name.as_str());
-            if properties.is_air()
-                || (!properties.blocks_motion_in_heightmap()
-                    && !properties.has_fluid()
-                    && !matches!(name, "minecraft:chorus_plant" | "minecraft:chorus_flower"))
-            {
-                continue;
+            if properties.is_air() {
+                return;
             }
-            // Kelp and seagrass hold water: far off they are the water around
-            // them, as saved chunks' far columns have them. As spans of their
-            // own they hid the seabed with no top face of theirs, a hole
-            // where the sky showed through (white dots across the sea).
+            let mut name = registry.state(state).map_or("", |s| s.name.as_str());
+            let hanging = crate::lod::hanging_plant(name);
+            if !hanging
+                && !properties.blocks_motion_in_heightmap()
+                && !properties.has_fluid()
+                && !crate::lod::visible_non_solid(name)
+            {
+                if crate::lod::surface_plant(name)
+                    && let Some(s) = column.surface
+                    && s.water.is_none()
+                {
+                    if s.height == y {
+                        plant = Some((y, state, (end - y > 1).then_some(state)));
+                    } else if let Some((base, _, upper)) = &mut plant
+                        && *base + 1 == y
+                    {
+                        *upper = Some(state);
+                    }
+                }
+                return;
+            }
+            // Keep the source water as the surface, even when a submerged
+            // cutout supplies a second model inside that fluid.
+            let mut fluid_state = state;
             if !properties.blocks_motion_in_heightmap()
                 && properties.has_fluid()
                 && !matches!(name, "minecraft:water" | "minecraft:lava")
                 && let Some(water) = water
             {
-                state = water;
+                fluid_state = water;
+                if !crate::lod::water_plant(name) {
+                    state = water;
+                }
                 name = "minecraft:water";
             }
             let fluid = matches!(name, "minecraft:water" | "minecraft:lava");
-            let biome = biome_map
-                .get(chunk.biome_id_at(x, y, z).0 as usize)
-                .copied()
-                .unwrap_or(0);
             // shortcut: no propagated far block light, use the normal lighting
             // engine if accurate distant block-light propagation is required.
             // Skylight is `shade_sky`'s, once the column is complete.
@@ -333,32 +430,76 @@ fn columns(chunk: &ProtoChunk, biome_map: &[u16], dimension: &str) -> Arc<[Colum
             } else {
                 0
             };
-            column.push(Span {
-                min: y as i16,
-                max: (y + 1) as i16,
-                state,
-                biome,
-                light,
-            });
-            if fluid {
-                let surface = column.surface.get_or_insert(Surface {
-                    height: bottom,
-                    state: BlockStateId(0),
-                    water: None,
-                    biome,
-                });
-                surface.water = Some((y + 1, state));
-            } else {
-                column.surface = Some(Surface {
-                    height: y + 1,
+            while y < end {
+                let next = ((y | 3) + 1).min(end);
+                let biome = biome_map
+                    .get(chunk.biome_id_at(x, y, z).0 as usize)
+                    .copied()
+                    .unwrap_or(0);
+                let span = Span {
+                    min: y as i16,
+                    max: next as i16,
                     state,
-                    water: None,
                     biome,
-                });
+                    light,
+                };
+                column.push(span);
+                if hanging {
+                    strand = true;
+                    y = next;
+                    continue;
+                }
+                if fluid {
+                    let surface = column.surface.get_or_insert(Surface {
+                        height: bottom,
+                        state: BlockStateId(0),
+                        water: None,
+                        biome,
+                    });
+                    surface.water = Some((next, fluid_state));
+                } else {
+                    column.surface = Some(Surface {
+                        height: next,
+                        state,
+                        water: None,
+                        biome,
+                    });
+                }
+                y = next;
             }
+        };
+        let mut current = None;
+        let mut first = min;
+        let mut y = min;
+        chunk
+            .terrain
+            .column_runs(x, z, min, max - 1, |state, blocks| {
+                if current != Some(state) {
+                    if let Some(previous) = current {
+                        emit(previous, first, y);
+                    }
+                    current = Some(state);
+                    first = y;
+                }
+                y += blocks as i32;
+            });
+        if let Some(state) = current {
+            emit(state, first, y);
         }
         if dimension != "minecraft:the_nether" {
-            shade_sky(&mut column, states, Dampening::PerLevel);
+            shade_sky(
+                &mut column,
+                states,
+                Dampening::PerLevel,
+                strand.then_some(registry),
+            );
+        }
+        // Keep the crossed model after shading, so it does not attenuate
+        // the sky light of its support. A higher roof supersedes it.
+        if let Some((y, state, upper)) = plant
+            && column.surface.is_some_and(|s| s.height == y)
+        {
+            column.add_surface_plant(state, upper);
         }
         column
     }))
@@ -397,7 +538,12 @@ enum Dampening {
 // stop it: the faces under them that far terrain shows are cliffs and
 // overhangs, which vanilla lights sideways from the open air, and they went
 // black. The lighting engine for exact light.
-fn shade_sky(column: &mut Column, states: &GenBlockStates, dampening: Dampening) {
+fn shade_sky(
+    column: &mut Column,
+    states: &GenBlockStates,
+    dampening: Dampening,
+    models: Option<&horizon_world::registry::BlockRegistry>,
+) {
     shade_runs(
         column,
         |id| {
@@ -405,6 +551,9 @@ fn shade_sky(column: &mut Column, states: &GenBlockStates, dampening: Dampening)
             // A solid block stops no light here, as the note above says; a
             // fluid or leaves take a level a block.
             !(state.motion && state.no_leaves)
+                && !models
+                    .and_then(|registry| registry.state(id))
+                    .is_some_and(|s| crate::lod::hanging_plant(&s.name))
         },
         dampening,
     );
@@ -445,12 +594,48 @@ fn shade_runs(column: &mut Column, dampens: impl Fn(BlockStateId) -> bool, dampe
     column.spans = shaded.into();
 }
 
-/// A wide cell's column is one point of the terrain: a cave, an overhang's
-/// lip or the water an aquifer-less sample puts in caves under sea level stood
-/// for the whole cell, a slab hanging over air or a band of water in a cliff
-/// once its neighbours were lower. Under the top solid span the column is
-/// ground: gaps take the span below, buried fluids the ground under them.
-fn fill_under_surface(column: &mut Column, fluid: impl Fn(BlockStateId) -> bool) {
+/// One sample cannot distinguish an arch from a hole in an isolated
+/// column. Preserve the highest opening another sample also sees, using
+/// only neighbours already present in this grid. The mesher closes any
+/// remaining cavities that cannot be reached from outside the terrain.
+/// Inputs run from sky down. Return the air interval above its floor.
+fn supported_opening(
+    samples: &[LodColumn],
+    index: usize,
+    side: usize,
+    width: i32,
+) -> Option<(i16, i16)> {
+    let min_height = (width / 2).max(2);
+    for pair in samples[index].1.windows(2) {
+        let (bottom, top) = (pair[1].1, pair[0].0);
+        if top.saturating_sub(bottom) < min_height {
+            continue;
+        }
+        let neighbours = [
+            (index % side != 0).then(|| index - 1),
+            (index % side + 1 < side).then_some(index + 1),
+            index.checked_sub(side),
+            (index + side < samples.len()).then_some(index + side),
+        ];
+        if neighbours.into_iter().flatten().any(|other| {
+            samples[other]
+                .1
+                .windows(2)
+                .any(|p| top.min(p[0].0).saturating_sub(bottom.max(p[1].1)) >= min_height)
+        }) {
+            return Some((bottom as i16, top as i16));
+        }
+    }
+    None
+}
+
+/// Close unsupported gaps and replace water from unsimulated aquifers
+/// with the ground below. A river under an arch stays at its own level.
+fn fill_under_surface(
+    column: &mut Column,
+    opening: Option<(i16, i16)>,
+    fluid: impl Fn(BlockStateId) -> bool,
+) {
     let Some(top) = column.spans.iter().rposition(|span| !fluid(span.state)) else {
         return;
     };
@@ -466,12 +651,15 @@ fn fill_under_surface(column: &mut Column, fluid: impl Fn(BlockStateId) -> bool)
         let mut span = span;
         if index <= top {
             if fluid(span.state) {
-                span.state = state;
+                if !opening.is_some_and(|(bottom, _)| bottom == span.max) {
+                    span.state = state;
+                }
             } else {
                 state = span.state;
             }
             if let Some(below) = filled.spans.last_mut()
                 && below.max < span.min
+                && opening != Some((below.max, span.min))
             {
                 below.max = span.min;
             }
@@ -485,6 +673,7 @@ fn fill_under_surface(column: &mut Column, fluid: impl Fn(BlockStateId) -> bool)
 /// used to evaluate the lattice first and throw all of it away in the per-cell
 /// cache check below.
 fn cached_grid(
+    hanging: &crate::lod::HangingStates,
     cache: &FxHashMap<(i32, i32), Arc<[Column; 256]>>,
     x: i32,
     z: i32,
@@ -499,7 +688,8 @@ fn cached_grid(
         for dx in 0..side {
             let (wx, wz) = (x + dx as i32 * width, z + dz as i32 * width);
             let cached = cache.get(&(wx >> 4, wz >> 4))?;
-            columns.push(Column::reduced(
+            columns.push(Column::reduced_with(
+                hanging,
                 cached,
                 (wx & 15) as usize,
                 (wz & 15) as usize,
@@ -511,6 +701,7 @@ fn cached_grid(
 }
 
 pub(super) struct VanillaLodSampler {
+    hanging: crate::lod::HangingStates,
     generator: Arc<VanillaTerrain>,
     worker: GeneratorWorker,
     builder: Option<Builder>,
@@ -533,6 +724,7 @@ impl VanillaLodSampler {
         ));
         let islands = EndIslands::new(generator.clone());
         Self {
+            hanging: crate::lod::HangingStates::new(generator.generator.data().registry()),
             generator,
             worker,
             builder,
@@ -546,8 +738,15 @@ impl VanillaLodSampler {
     }
 }
 impl LodSampler for VanillaLodSampler {
+    fn set_detail_waker(&mut self, wake: Box<dyn Fn() + Send + Sync>) {
+        if let Some(builder) = &self.builder {
+            let _ = builder.shared.ready.set(wake);
+        }
+    }
+
     fn fork(&self) -> Option<Box<dyn LodSampler>> {
         Some(Box::new(Self {
+            hanging: self.hanging.clone(),
             generator: self.generator.clone(),
             worker: self.generator.generator.worker(),
             builder: None,
@@ -610,7 +809,8 @@ impl LodSampler for VanillaLodSampler {
         if width <= 16
             && let Some(columns) = self.cache.get(&(x >> 4, z >> 4))
         {
-            return Column::reduced(
+            return Column::reduced_with(
+                &self.hanging,
                 columns,
                 (x & 15) as usize,
                 (z & 15) as usize,
@@ -620,7 +820,7 @@ impl LodSampler for VanillaLodSampler {
         self.grid(x, z, width, 1).pop().unwrap_or_default()
     }
     fn grid(&mut self, x: i32, z: i32, width: i32, side: usize) -> Vec<Column> {
-        if let Some(columns) = cached_grid(&self.cache, x, z, width, side) {
+        if let Some(columns) = cached_grid(&self.hanging, &self.cache, x, z, width, side) {
             return columns;
         }
         let samples =
@@ -631,11 +831,15 @@ impl LodSampler for VanillaLodSampler {
                 Ok(samples) => samples,
                 Err(error) => {
                     log::warn!("Horizon: direct far sampling failed: {error}");
-                    return vec![Column::default(); side * side];
+                    // LodSampler::grid reserves a short result for a retry.
+                    // A full grid of air is valid terrain, e.g. the End void.
+                    return Vec::new();
                 }
             };
+        let preserve =
+            !self.approximate && width > 1 && self.generator.dimension == "minecraft:overworld";
         samples
-            .into_iter()
+            .iter()
             .enumerate()
             .map(|(index, (surface, spans))| {
                 let (wx, wz) = (
@@ -645,14 +849,27 @@ impl LodSampler for VanillaLodSampler {
                 if width <= 16
                     && let Some(columns) = self.cache.get(&(wx >> 4, wz >> 4))
                 {
-                    return Column::reduced(
+                    return Column::reduced_with(
+                        &self.hanging,
                         columns,
                         (wx & 15) as usize,
                         (wz & 15) as usize,
                         width as usize,
                     );
                 }
-                self.preview_column(wx + width / 2, wz + width / 2, width, surface, spans)
+                let opening = if preserve {
+                    supported_opening(&samples, index, side, width)
+                } else {
+                    None
+                };
+                self.preview_column(
+                    wx + width / 2,
+                    wz + width / 2,
+                    width,
+                    *surface,
+                    spans,
+                    opening,
+                )
             })
             .collect()
     }
@@ -664,7 +881,8 @@ impl VanillaLodSampler {
         z: i32,
         width: i32,
         surface: Option<SurfaceSample>,
-        spans: Vec<(i32, i32, BlockStateId)>,
+        spans: &[(i32, i32, BlockStateId)],
+        opening: Option<(i16, i16)>,
     ) -> Column {
         let surface = surface.map(|sample| self.generator.client_surface(sample));
         let biome = surface.map_or(0, |surface| surface.biome);
@@ -673,7 +891,7 @@ impl VanillaLodSampler {
             surface,
             spans: crate::lod::Spans::new(),
         };
-        for (min, max, state) in spans.into_iter().rev() {
+        for &(min, max, state) in spans.iter().rev() {
             column.push(Span {
                 min: min as i16,
                 max: max as i16,
@@ -697,7 +915,7 @@ impl VanillaLodSampler {
         let light = if nether { 0 } else { 240 };
         if width > 1 && self.generator.dimension == "minecraft:overworld" {
             let states = self.generator.generator.data().block_states();
-            fill_under_surface(&mut column, |state| states.get(state).has_fluid());
+            fill_under_surface(&mut column, opening, |state| states.get(state).has_fluid());
         }
         self.vegetation.apply(&mut column, x, z, width, light);
         self.islands.apply(&mut column, x, z, width, light);
@@ -706,6 +924,7 @@ impl VanillaLodSampler {
                 &mut column,
                 self.generator.generator.data().block_states(),
                 Dampening::PerRun,
+                None,
             );
         }
         column
@@ -715,6 +934,50 @@ impl VanillaLodSampler {
 #[cfg(test)]
 mod tests {
     use horizon_world::native_load_context::DataLoadOrigin;
+    #[test]
+    fn opening_needs_a_matching_neighbour_and_resolvable_height() {
+        let rock = BlockStateId(1);
+        let arch = (None, vec![(92, 103, rock), (-64, 62, rock)]);
+        let mut samples = vec![(None, Vec::new()); 9];
+        samples[2] = arch.clone();
+        samples[3] = arch.clone();
+        assert_eq!(supported_opening(&samples, 2, 3, 4), None, "no row wrap");
+        samples[5] = (None, vec![(80, 102, rock), (-64, 73, rock)]);
+        assert_eq!(supported_opening(&samples, 2, 3, 4), Some((62, 92)));
+        assert_eq!(supported_opening(&samples, 2, 3, 16), None);
+        samples[5] = (None, vec![(57, 99, rock), (-64, 51, rock)]);
+        assert_eq!(supported_opening(&samples, 2, 3, 4), None);
+    }
+
+    #[test]
+    fn river_below_an_arch_survives_but_buried_water_does_not() {
+        let cell = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let spans = vec![
+            cell(-64, 0, 1),
+            cell(0, 9, 2),
+            cell(11, 60, 1),
+            cell(60, 63, 2),
+            cell(78, 98, 1),
+        ];
+        let mut column = Column {
+            surface: None,
+            spans: spans.into(),
+        };
+        let fluid = |s: BlockStateId| s.0 == 2;
+        fill_under_surface(&mut column, Some((63, 78)), fluid);
+        assert_eq!(
+            column.spans.as_slice(),
+            &[cell(-64, 60, 1), cell(60, 63, 2), cell(78, 98, 1)]
+        );
+        fill_under_surface(&mut column, None, fluid);
+        assert_eq!(column.spans.as_slice(), &[cell(-64, 98, 1)]);
+    }
     /// The all-cached path must return exactly the per-cell reductions the
     /// old override produced, including negative chunk coordinates.
     #[test]
@@ -731,7 +994,7 @@ mod tests {
         cache.insert((0, 0), columns.clone());
         cache.insert((-1, -1), columns.clone());
         for (x, z) in [(0, 0), (4, 4), (8, 8), (-8, -8), (-16, -16)] {
-            let fast = cached_grid(&cache, x, z, 4, 2)
+            let fast = cached_grid(&Default::default(), &cache, x, z, 4, 2)
                 .unwrap_or_else(|| panic!("inside cached chunks at {x},{z}"));
             for dz in 0..2 {
                 for dx in 0..2 {
@@ -744,8 +1007,8 @@ mod tests {
             }
         }
         // One missing chunk falls back to the generator path.
-        assert!(cached_grid(&cache, 12, 0, 4, 2).is_none());
-        assert!(cached_grid(&cache, 0, 0, 32, 2).is_none());
+        assert!(cached_grid(&Default::default(), &cache, 12, 0, 4, 2).is_none());
+        assert!(cached_grid(&Default::default(), &cache, 0, 0, 32, 2).is_none());
     }
 
     use super::*;
@@ -754,16 +1017,26 @@ mod tests {
     #[test]
     fn far_detail_follows_the_latest_request() {
         let mut requests = Requests::default();
+        requests.ask(&[(24, 2), (25, 1), (-17, 0), (-24, 1), (10, 0)], [0, 0]);
+        assert_eq!(requests.chunks, [(24, 2), (-17, 0), (10, 0)]);
         requests.ask(&[(0, 0), (1, 0), (40, 0)], [0, 0]);
         // Flown on east: the columns at the start are behind, out of the request.
-        requests.current.insert(batch_origin((48, 0)));
+        let still_wanted = requests.start(batch_origin((48, 0)));
+        let old = requests.start((0, 0));
+        let approaching = requests.start((56, 8));
         requests.finished.insert((41, 0));
         requests.ask(&[(40, 0), (41, 0), (48, 1), (60, 3)], [640, 0]);
-        let mut pending: Vec<_> = requests.chunks.iter().copied().collect();
-        pending.sort_unstable();
         // Neither what is being built nor what is done is asked for again.
-        assert_eq!(pending, [(40, 0), (60, 3)]);
+        assert_eq!(requests.chunks, [(40, 0), (60, 3)]);
         assert_eq!(requests.center, [640, 0]);
+        assert!(old.load(Ordering::Relaxed));
+        assert!(!still_wanted.load(Ordering::Relaxed));
+        assert!(!approaching.load(Ordering::Relaxed));
+        requests.ask(&[(60, 3)], [624, 0]);
+        assert!(!still_wanted.load(Ordering::Relaxed));
+        requests.ask(&[(-80, 3)], [-1280, 0]);
+        assert!(still_wanted.load(Ordering::Relaxed));
+        assert!(approaching.load(Ordering::Relaxed));
     }
     #[test]
     #[ignore = "daily"]
@@ -978,6 +1251,35 @@ mod tests {
             "reuses completed compact data"
         );
         drop(sampler);
+        // A view abandoned after the first finished target should leave
+        // the rest of the halo ungenerated. The target itself still has
+        // all nine neighbour writes and must match an uninterrupted pass.
+        let mut interrupted = terrain.generator.worker();
+        let cancel = AtomicBool::new(false);
+        let mut first = None;
+        assert!(
+            decorated_batch(
+                &mut interrupted,
+                key,
+                BATCH,
+                Some(&Halo::default()),
+                &cancel,
+                |chunk| {
+                    let pos = chunk.position();
+                    first.get_or_insert_with(|| {
+                        (
+                            (pos.x, pos.z),
+                            columns(chunk, &terrain.biome_map, "minecraft:overworld"),
+                        )
+                    });
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            )?
+            .is_empty()
+        );
+        assert!(interrupted.stage_timings().chunks < (BATCH + 4).pow(2) as u64);
+        let (first_key, first_columns) = first.unwrap();
+        drop(interrupted);
         let mut worker = terrain.generator.worker();
         let started = std::time::Instant::now();
         for x in 0..BATCH {
@@ -989,23 +1291,34 @@ mod tests {
         let separate = started.elapsed();
         let started = std::time::Instant::now();
         let mut emitted = FxHashMap::default();
-        let region = decorated_batch(&mut worker, key, BATCH, &AtomicBool::new(false), |chunk| {
-            let pos = chunk.position();
-            assert!(
-                emitted
-                    .insert(
-                        (pos.x, pos.z),
-                        columns(chunk, &terrain.biome_map, "minecraft:overworld")
-                    )
-                    .is_none()
-            );
-        })?;
+        let halo = Halo::default();
+        let east = (key.0 + BATCH, key.1);
+        let first_batch = halo.for_batch(key, std::iter::once(east));
+        let region = decorated_batch(
+            &mut worker,
+            key,
+            BATCH,
+            Some(&first_batch),
+            &AtomicBool::new(false),
+            |chunk| {
+                let pos = chunk.position();
+                assert!(
+                    emitted
+                        .insert(
+                            (pos.x, pos.z),
+                            columns(chunk, &terrain.biome_map, "minecraft:overworld")
+                        )
+                        .is_none()
+                );
+            },
+        )?;
         eprintln!(
             "far generation: {} separate targets={separate:?}, shared targets={:?}",
             emitted.len(),
             started.elapsed()
         );
         assert_eq!(emitted.len(), (BATCH * BATCH) as usize);
+        assert_eq!(emitted[&first_key], first_columns);
         for (key, data) in emitted {
             assert_eq!(
                 data,
@@ -1013,6 +1326,43 @@ mod tests {
                 "emitted before all neighbouring features completed"
             );
         }
+        drop(region);
+        // A different worker picks up the batch to the east. Decorations
+        // from the first batch must not be present in its terrain inputs.
+        let last_batch = halo.for_batch(east, std::iter::empty());
+        let mut other = terrain.generator.worker();
+        let mut reused = FxHashMap::default();
+        decorated_batch(
+            &mut other,
+            east,
+            BATCH,
+            Some(&last_batch),
+            &AtomicBool::new(false),
+            |chunk| {
+                let pos = chunk.position();
+                reused.insert(
+                    (pos.x, pos.z),
+                    columns(chunk, &terrain.biome_map, "minecraft:overworld"),
+                );
+            },
+        )?;
+        assert!(other.stage_timings().chunks < (BATCH + 4).pow(2) as u64);
+        assert_eq!(reused.len(), (BATCH * BATCH) as usize);
+        decorated_batch(
+            &mut worker,
+            east,
+            BATCH,
+            None,
+            &AtomicBool::new(false),
+            |chunk| {
+                let pos = chunk.position();
+                assert_eq!(
+                    reused.remove(&(pos.x, pos.z)).unwrap(),
+                    columns(chunk, &terrain.biome_map, "minecraft:overworld")
+                );
+            },
+        )?;
+        assert!(reused.is_empty());
         assert_eq!(batch_origin((-1, -BATCH - 1)), (-BATCH, -2 * BATCH));
         let stop = AtomicBool::new(true);
         assert!(decorated_region(&mut terrain.generator.worker(), key, &stop)?.is_none());
@@ -1031,6 +1381,7 @@ mod tests {
                 &mut generator.worker(),
                 center,
                 BATCH,
+                None,
                 &AtomicBool::new(false),
                 |_| emitted += 1,
             )?;
