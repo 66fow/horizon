@@ -12,6 +12,53 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Outer radius of all near chunk vertices accepted by `in_view_distance`.
+/// Its gap excludes one chunk on each axis. Allow another for the two
+/// positions within their chunks, and one block for displaced faces. Use
+/// the whole footprint so turning or crossing a chunk cannot move the bias.
+pub(super) fn overlap_radius(detail: f32) -> f32 {
+    let radius = (detail / 16.0).ceil() as i32;
+    if !(1..=256).contains(&radius) {
+        return detail + 48.0;
+    }
+    // For each integer X gap only the largest legal Z can be furthest.
+    // The streaming test is strict, hence the subtraction of one.
+    let mut squared = 0;
+    for x in 0..radius {
+        let z = (radius * radius - 1 - x * x).isqrt();
+        squared = squared.max((x + 2).pow(2) + (z + 2).pow(2));
+    }
+    16.0 * (squared as f32).sqrt() + 1.0
+}
+
+/// Near water wins over the distant surface under it. A retiring tile can
+/// fill holes only behind both. The section walk already appended near
+/// water back to front. Visible tiles are sorted the other way, including
+/// their instance tie break. Visit them backwards in each remaining tier.
+pub(super) fn emit_water<T>(
+    sections: &[T],
+    tiles: &[T],
+    replaced: impl Fn(&T) -> bool,
+    mut emit: impl FnMut(&T),
+) {
+    for draw in sections {
+        emit(draw);
+    }
+    let mut old = false;
+    for draw in tiles.iter().rev() {
+        if replaced(draw) {
+            old = true;
+        } else {
+            emit(draw);
+        }
+    }
+    if old {
+        for draw in tiles.iter().rev().filter(|draw| replaced(draw)) {
+            emit(draw);
+        }
+    }
+}
+
 /// Finished tile meshes not uploaded yet, the tiles they replace (removed
 /// once every mesh is in) and the columns they leave out.
 #[derive(Default)]
@@ -22,9 +69,24 @@ pub(super) struct Pending {
     order: VecDeque<TileKey>,
     removed: FxHashSet<TileKey>,
     cutout: Option<FxHashSet<(i32, i32)>>,
+    /// One coalescing successor for jobs arriving while a new tile waits
+    /// for its siblings. Only the active batch can have a successor.
+    following: Option<Box<Pending>>,
 }
 
 impl Pending {
+    fn queue(&mut self, waiting_for_publication: bool) -> &mut Self {
+        if waiting_for_publication || self.following.is_some() {
+            self.following.get_or_insert_default()
+        } else {
+            self
+        }
+    }
+
+    fn queued(&self) -> usize {
+        self.meshes.len() + self.following.as_ref().map_or(0, |p| p.meshes.len())
+    }
+
     /// Takes in the next job, with the same result as applying both in
     /// turn: newer meshes replace waiting ones, tiles meshed again are not
     /// removed, and tiles removed now drop their waiting meshes.
@@ -46,6 +108,13 @@ impl Pending {
         }
         if cutout.is_some() {
             self.cutout = cutout;
+        }
+        // Repeated cancellation and re-entry leave holes in the order.
+        // Keep each surviving key's first position and bound stale slots.
+        if self.order.len() > 128 + 2 * self.meshes.len() {
+            let mut seen = FxHashSet::default();
+            self.order
+                .retain(|key| self.meshes.contains_key(key) && seen.insert(*key));
         }
     }
 }
@@ -234,6 +303,11 @@ impl LodTracker {
         start: Instant,
     ) {
         let unshown = std::mem::take(&mut self.unshown);
+        if crate::lod::trace::enabled() {
+            for &key in &unshown {
+                crate::lod::trace::mark("publish", key, 0);
+            }
+        }
         let whole = start.checked_sub(FADE).unwrap_or(start);
 
         if !unshown.is_empty() {
@@ -400,6 +474,7 @@ pub(super) fn instance(origin: [f32; 3], fade: u32) -> [f32; 4] {
     ]
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Visible {
     pub key: TileKey,
     pub distance: u64,
@@ -409,6 +484,52 @@ pub(super) struct Visible {
     /// after theirs (`Renderer::render`'s water tiers), so depth leaves it only
     /// where they have none yet.
     pub old: bool,
+}
+
+/// Order by squared distance, breaking ties by tile. Scatter into the
+/// reusable scratch list. The high bits in use vary with the
+/// camera height and can span more than forty powers of two. A bucket
+/// never changes the order: comparisons inside it use every bit.
+pub(super) fn sort_visible(out: &mut Vec<Visible>, scratch: &mut Vec<Visible>) {
+    let order =
+        |a: &Visible, b: &Visible| a.distance.cmp(&b.distance).then_with(|| a.key.cmp(&b.key));
+    if out.len() < 200 || out.len() > u32::MAX as usize {
+        out.sort_unstable_by(order);
+        return;
+    }
+    let (lo, hi) = out.iter().fold((u64::MAX, 0), |(lo, hi), v| {
+        (lo.min(v.distance), hi.max(v.distance))
+    });
+    let mut bins = [0u32; 4096];
+    let width = out.len().min(bins.len()).next_power_of_two();
+    let ends = &mut bins[..width];
+    let bits = u64::BITS - (hi - lo).leading_zeros();
+    let shift = bits.saturating_sub(width.ilog2());
+    let bucket = |v: &Visible| ((v.distance - lo) >> shift) as usize;
+    for v in &*out {
+        ends[bucket(v)] += 1;
+    }
+    let mut start = 0;
+    for offset in &mut *ends {
+        let count = *offset;
+        *offset = start;
+        start += count;
+    }
+    scratch.resize(out.len(), out[0]);
+    for &v in &*out {
+        let offset = &mut ends[bucket(&v)];
+        scratch[*offset as usize] = v;
+        *offset += 1;
+    }
+    let mut start = 0;
+    for &end in &*ends {
+        let end = end as usize;
+        if end > start + 1 {
+            scratch[start..end].sort_unstable_by(order);
+        }
+        start = end;
+    }
+    std::mem::swap(out, scratch);
 }
 
 impl Tile {
@@ -523,6 +644,7 @@ impl Renderer {
                 });
                 self.lod_tracker
                     .record_uploaded(key, shown.is_some(), previous.is_some());
+                crate::lod::trace::mark("upload", key, u64::from(shown.is_some()));
                 self.lods.insert(
                     key,
                     Tile {
@@ -554,6 +676,7 @@ impl Renderer {
     }
 
     pub fn remove_lod(&mut self, key: TileKey) {
+        crate::lod::trace::mark("remove", key, 0);
         if let Some(copies) = &mut self.capture_copies {
             copies.forget_tile(key);
         }
@@ -565,6 +688,7 @@ impl Renderer {
     }
 
     pub fn clear_lods(&mut self) {
+        crate::lod::trace::clear_view();
         if let Some(copies) = &mut self.capture_copies {
             copies.clear_tiles();
         }
@@ -593,8 +717,8 @@ impl Renderer {
     }
 
     /// Queues a finished mesh job (`Lod::update`, `Lod::removed`,
-    /// `Lod::take_cutout`) for `upload_lods`, joining one still uploading
-    /// (`Pending::add`).
+    /// `Lod::take_cutout`) for `upload_lods`. Once a new tile is waiting
+    /// to be shown, later jobs cannot extend its batch indefinitely.
     pub fn queue_lods(
         &mut self,
         meshes: Vec<(TileKey, SectionMesh)>,
@@ -606,7 +730,18 @@ impl Renderer {
         }
         self.lod_pending
             .get_or_insert_default()
+            .queue(!self.lod_tracker.unshown.is_empty())
             .add(meshes, removed, cutout);
+    }
+
+    /// Queue, residents awaiting publication and candidates for the last
+    /// view. The latter have passed the frustum test, not the GPU depth test.
+    pub fn lod_pipeline(&self) -> (usize, usize, usize) {
+        (
+            self.lod_pending.as_ref().map_or(0, Pending::queued),
+            self.lod_tracker.unshown.len(),
+            self.visible_lods.len(),
+        )
     }
 
     /// Uploads queued tile meshes for about `budget` (at least one), then,
@@ -635,6 +770,22 @@ impl Renderer {
         for (previous, _) in stood_in {
             self.release_mesh(previous);
         }
+        // Each batch has a separate cutout and ancestor set. If the last
+        // upload consumes the budget, still publish the complete group.
+        let mut remaining = if cfg!(target_os = "ios") {
+            3
+        } else {
+            usize::MAX
+        };
+        while self.lod_pending.is_some() {
+            self.upload_lod_batch(start, budget, &mut remaining);
+            if remaining == 0 || start.elapsed() >= budget {
+                break;
+            }
+        }
+    }
+
+    fn upload_lod_batch(&mut self, start: Instant, budget: Duration, remaining: &mut usize) {
         let Some(pending) = self.lod_pending.as_ref() else {
             return;
         };
@@ -659,6 +810,7 @@ impl Renderer {
                 .find(|key| pending.meshes.contains_key(key));
             let Some(key) = next else {
                 let pending = self.lod_pending.take().expect("pending tiles");
+                self.lod_pending = pending.following.map(|batch| *batch);
                 self.lod_tracker.finish_batch(
                     &mut self.lods,
                     pending.removed,
@@ -675,8 +827,10 @@ impl Renderer {
             let keep = mesh.keep
                 || around_new.contains(&key)
                 || taken.overlaps(key, pending.cutout.as_ref(), &self.lod_cutout);
+            let more = !pending.meshes.is_empty();
             self.upload_lod(key, &mesh, keep);
-            if start.elapsed() >= budget {
+            *remaining -= 1;
+            if more && (*remaining == 0 || start.elapsed() >= budget) {
                 return;
             }
         }
@@ -714,6 +868,75 @@ mod tests {
     use crate::mesher::TerrainVertex;
 
     #[test]
+    fn visible_order_is_exact_for_ties_and_extreme_distance_ranges() {
+        let mut scratch = Vec::new();
+        for n in [0_i32, 1, 199, 200, 297, 1024, 11_000] {
+            for mode in 0..4 {
+                let mut tiles: Vec<_> = (0..n)
+                    .rev()
+                    .map(|i| Visible {
+                        key: TileKey {
+                            x: i % 17 - 8,
+                            z: i / 17,
+                            level: (i % 23) as u8,
+                        },
+                        distance: match mode {
+                            0 => 0,
+                            1 => (i % 3) as u64,
+                            2 => ((1u64 << (i % 55)) as f64).to_bits(),
+                            _ => (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                        },
+                        origin: [i as f32, 0., 0.],
+                        fade: i as u32,
+                        old: i % 7 == 0,
+                    })
+                    .collect();
+                let mut expected = tiles.clone();
+                expected.sort_unstable_by_key(|v| (v.distance, v.key));
+                sort_visible(&mut tiles, &mut scratch);
+                assert_eq!(tiles.len(), expected.len());
+                for (a, b) in tiles.iter().zip(expected) {
+                    assert_eq!((a.key, a.distance, a.fade), (b.key, b.distance, b.fade));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn water_draws_near_then_current_then_replaced_with_reverse_instance_ties() {
+        // Sections and tiles omit different instances with no water.
+        let sections = [(31, false), (27, false), (5, false)];
+        let tiles = [(34, true), (39, false), (42, true), (44, false), (49, true)];
+        let mut order = Vec::new();
+        emit_water(&sections, &tiles, |draw| draw.1, |draw| order.push(draw.0));
+        assert_eq!(order, [31, 27, 5, 44, 39, 49, 42, 34]);
+        order.clear();
+        emit_water(&sections, &tiles, |_| false, |draw| order.push(draw.0));
+        assert_eq!(order, [31, 27, 5, 49, 44, 42, 39, 34]);
+    }
+
+    #[test]
+    fn near_bias_ends_after_the_outermost_visible_chunk_corner() {
+        for radius in [1, 2, 3, 8, 11, 12, 16, 32, 63, 128, 256] {
+            let mut farthest = 0.0_f32;
+            for x in -radius - 1..=radius + 1 {
+                for z in -radius - 1..=radius + 1 {
+                    if crate::streaming::in_view_distance((0, 0), radius, x, z) {
+                        let dx = (x.abs() + 1) as f32 * 16.;
+                        let dz = (z.abs() + 1) as f32 * 16.;
+                        farthest = farthest.max(dx.hypot(dz));
+                    }
+                }
+            }
+            let bias = overlap_radius(radius as f32 * 16.);
+            assert!(
+                bias >= farthest && bias <= farthest + 1.001,
+                "{radius}: {bias} vs {farthest}"
+            );
+        }
+    }
+
+    #[test]
     fn tiles_fade_in_on_their_own_grid() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
@@ -741,6 +964,44 @@ mod tests {
         // A section's largest code keeps its UV step exact (terrain_uv).
         let w = 129.0f32 + 1.0 / 32768.0;
         assert_eq!(w.fract(), 1.0 / 32768.0);
+    }
+
+    #[test]
+    fn later_jobs_cannot_hold_a_complete_tile_set_or_change_its_cutout() {
+        let key = |x| TileKey { x, z: 0, level: 0 };
+        let mut pending = Pending::default();
+        pending.queue(false).add(
+            vec![
+                (key(0), SectionMesh::default()),
+                (key(1), SectionMesh::default()),
+            ],
+            vec![key(2)],
+            Some([(0, 0)].into_iter().collect()),
+        );
+        let uploaded = pending.order.pop_front().unwrap();
+        pending.meshes.remove(&uploaded);
+        for n in 0..1024 {
+            pending.queue(true).add(
+                vec![
+                    (key(2), SectionMesh::default()),
+                    (key(n + 4), SectionMesh::default()),
+                ],
+                vec![key(n + 3), uploaded],
+                Some([(n, 0)].into_iter().collect()),
+            );
+        }
+        assert_eq!(pending.order, [key(1)]);
+        assert!(pending.meshes.contains_key(&key(1)));
+        assert!(pending.removed.contains(&key(2)));
+        assert!(pending.cutout.unwrap().contains(&(0, 0)));
+        let next = pending.following.unwrap();
+        assert!(next.following.is_none());
+        assert_eq!(next.meshes.len(), 2);
+        assert!(next.meshes.contains_key(&key(2)));
+        assert!(next.meshes.contains_key(&key(1027)));
+        assert!(next.removed.contains(&uploaded));
+        assert!(next.cutout.unwrap().contains(&(1023, 0)));
+        assert!(next.order.len() < 150);
     }
 
     #[test]
