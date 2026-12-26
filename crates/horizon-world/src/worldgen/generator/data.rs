@@ -30,6 +30,8 @@ pub struct GeneratorData {
     pub(super) integers: BTreeSet<(String, String)>,
     pub(super) noises: BTreeMap<String, String>,
     pub(super) densities: BTreeMap<String, String>,
+    /// A custom density graph may distinguish a volume from scalar calls.
+    pub(super) bundled_surface: bool,
     pub(super) rules: BTreeMap<String, String>,
     pub(super) settings: BTreeMap<String, String>,
     pub(super) presets: BTreeMap<String, String>,
@@ -377,6 +379,9 @@ impl GeneratorData {
             integers,
             noises: read_bundle(dir, ov, "noises")?,
             densities: read_bundle(dir, ov, "densities")?,
+            bundled_surface: ["densities", "settings", "noises", overrides::DIMENSIONS]
+                .into_iter()
+                .all(|bundle| ov.entries(bundle).next().is_none()),
             rules: read_bundle(dir, ov, "rules")?,
             settings: read_bundle(dir, ov, "settings")?,
             world_presets: read_bundle(dir, ov, "world_presets")?,
