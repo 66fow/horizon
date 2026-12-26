@@ -19,6 +19,11 @@ use backpressure::compress_records;
 pub mod biome_regions;
 pub mod block_entity_encode;
 mod block_entity_order;
+pub mod far_changes;
+mod far_lod;
+mod far_summaries;
+use far_lod::{SavedFar, SavedLodSampler};
+
 mod far_regions;
 pub mod level_mods;
 pub mod metadata;
@@ -3025,7 +3030,7 @@ pub struct SaveDir {
     /// The region file headers kept for far readers (`far_record`).
     far_regions: far_regions::FarRegions,
     /// Saved chunks decoded for far terrain, shared by its sampling threads
-    /// (`lod_surfaces_shared`), oldest first.
+    /// (`lod_saved_shared`), oldest first.
     lod_decoded: Mutex<LodDecoded>,
     /// What older chunks are upgraded with, found on the first one read.
     datafix_context: OnceLock<Option<DatafixContext>>,
@@ -3111,13 +3116,9 @@ fn is_portal_ticket(ticket: &Tag) -> bool {
 }
 #[derive(Default)]
 struct LodDecoded {
-    chunks: crate::fast_hash::FxHashMap<(i32, i32), (std::time::Instant, LodSurfaces)>,
+    chunks: crate::fast_hash::FxHashMap<(i32, i32), (std::time::Instant, SavedFar)>,
     order: std::collections::VecDeque<(i32, i32)>,
 }
-/// Saved chunks kept decoded for far terrain (each tens of kilobytes), and
-/// for how long: edits saved later show after it.
-const LOD_DECODED: usize = 1024;
-const LOD_DECODED_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 impl SaveDir {
     /// This dimension's server-owned mod attachments: `data/horizon/attachments.dat`, Horizon's
     /// own namespace. A file that doesn't read is moved aside to `attachments.dat.corrupt`, with
@@ -5411,149 +5412,6 @@ pub struct Persistent<G> {
     pub biomes: Arc<Biomes>,
 }
 type LodSurfaces = Arc<[crate::lod::Column; 256]>;
-/// The coarsest far tile spacing whose columns read saved chunks: 16 blocks
-/// a column, and 4 with Reduced far detail (`LodSampler::set_approximate`).
-const SAVED_LOD_STRIDE: i32 = 16;
-const SAVED_LOD_STRIDE_REDUCED: i32 = 4;
-struct SavedLodSampler<G: ChunkGenerator> {
-    generator: Arc<Persistent<G>>,
-    inner: Box<dyn crate::streaming::LodSampler>,
-    cache: std::collections::VecDeque<((i32, i32), Option<LodSurfaces>)>,
-    details: Vec<crate::streaming::LodDetail>,
-    /// Reduced far detail: saved chunks only in tiles up to
-    /// `SAVED_LOD_STRIDE_REDUCED` blocks a column.
-    approximate: bool,
-    /// Chunks the generator decorated for far terrain alone, kept from
-    /// earlier sessions; saved chunks take precedence over them.
-    generated: Arc<crate::lod::cache::DiskCache>,
-    /// The generator's far samples from earlier sessions (`lod::bake`).
-    bake: Option<Arc<crate::lod::bake::LodBake>>,
-}
-impl<G: ChunkGenerator> SavedLodSampler<G> {
-    fn saved_columns(&mut self, key: (i32, i32)) -> Option<LodSurfaces> {
-        let cached = match self.cache.iter().position(|(at, _)| *at == key) {
-            Some(index) => self.cache.remove(index).unwrap(),
-            None => (
-                key,
-                self.generator.save.lod_surfaces_shared(
-                    key.0,
-                    key.1,
-                    &self.generator.registry,
-                    &self.generator.biomes,
-                ),
-            ),
-        };
-        let columns = cached.1.clone();
-        self.cache.push_front(cached);
-        self.cache.truncate(128);
-        columns
-    }
-}
-impl<G: ChunkGenerator> crate::streaming::LodSampler for SavedLodSampler<G> {
-    fn fork(&self) -> Option<Box<dyn crate::streaming::LodSampler>> {
-        Some(Box::new(Self {
-            generator: self.generator.clone(),
-            inner: self.inner.fork()?,
-            cache: Default::default(),
-            details: Vec::new(),
-            approximate: self.approximate,
-            generated: self.generated.clone(),
-            bake: self.bake.clone(),
-        }))
-    }
-    fn set_approximate(&mut self, approximate: bool) {
-        self.approximate = approximate;
-        self.inner.set_approximate(approximate);
-    }
-    fn request_detail(&mut self, chunks: &[(i32, i32)], center: [i32; 2]) {
-        let mut missing = Vec::new();
-        for &key in chunks {
-            // Generated chunks from earlier sessions answer only these
-            // requests: reading them for every sampled cell of a coarse tile
-            // slowed sampling more than it saved.
-            if let Some(columns) = self
-                .saved_columns(key)
-                .or_else(|| self.generated.get(key.0, key.1))
-            {
-                self.details.push((key, columns));
-            } else {
-                missing.push(key);
-            }
-        }
-        self.inner.request_detail(&missing, center);
-    }
-    fn drain_details(&mut self) -> Vec<crate::streaming::LodDetail> {
-        let mut details = std::mem::take(&mut self.details);
-        for (key, generated) in self.inner.drain_details() {
-            // A generation batch also returns neighbouring, unrequested chunks.
-            // Their saved builds must take precedence too.
-            let columns = self.saved_columns(key).unwrap_or_else(|| {
-                self.generated.put(key.0, key.1, &generated);
-                generated
-            });
-            details.push((key, columns));
-        }
-        details
-    }
-    fn grid(&mut self, x: i32, z: i32, stride: i32, side: usize) -> Vec<crate::lod::Column> {
-        let approximate = self.approximate;
-        let baked = (self.bake.as_ref()).and_then(|b| b.grid(approximate, [x, z], stride, side));
-        let mut columns = baked.unwrap_or_else(|| {
-            let columns = self.inner.grid(x, z, stride, side);
-            if let Some(bake) = &self.bake {
-                bake.put_grid(approximate, [x, z], stride, side, &columns);
-            }
-            columns
-        });
-        // Saved chunks show in tiles up to 16 blocks a column. With Reduced far
-        // detail only up to 4 (within about a kilometre): coarser tiles keep
-        // the generator's terrain, which saved chunks were made from, since
-        // decoding up to 256 saved chunks for each of them held the whole far
-        // view back for minutes in large saves. Edits that far away show once
-        // their tiles refine on approach.
-        let limit = if self.approximate {
-            SAVED_LOD_STRIDE_REDUCED
-        } else {
-            SAVED_LOD_STRIDE
-        };
-        if stride <= limit {
-            for (index, column) in columns.iter_mut().enumerate() {
-                let (wx, wz) = (
-                    x + (index % side) as i32 * stride,
-                    z + (index / side) as i32 * stride,
-                );
-                if let Some(saved) = self.saved_columns((wx >> 4, wz >> 4)) {
-                    *column = crate::lod::Column::reduced(
-                        &saved,
-                        (wx & 15) as usize,
-                        (wz & 15) as usize,
-                        stride as usize,
-                    );
-                }
-            }
-        }
-        columns
-    }
-    fn sample(&mut self, x: i32, z: i32) -> Option<crate::lod::Surface> {
-        self.column(x, z).surface
-    }
-    fn column(&mut self, x: i32, z: i32) -> crate::lod::Column {
-        self.reduced_column(x, z, 1)
-    }
-    fn reduced_column(&mut self, x: i32, z: i32, width: i32) -> crate::lod::Column {
-        if width <= 16
-            && let Some(columns) = self.saved_columns((x >> 4, z >> 4))
-        {
-            return crate::lod::Column::reduced(
-                &columns,
-                (x & 15) as usize,
-                (z & 15) as usize,
-                width as usize,
-            );
-        }
-        self.inner.reduced_column(x, z, width)
-    }
-}
 
 /// Unpack a section's paletted container into `out` (4096 blocks or 64 biome
 /// cells): each entry's palette index as stored, unchecked. Returns the
@@ -5576,12 +5434,21 @@ fn lod_palette_indices(container: &Tag, out: &mut [u16], minimum_bits: u32) -> O
     if data.len() != out.len().div_ceil(per_word) {
         return None;
     }
-    for (word, indices) in data.iter().zip(out.chunks_mut(per_word)) {
-        let mut word = *word as u64;
-        for index in indices {
-            *index = (word & ((1 << bits) - 1)) as u16;
-            word >>= bits;
+    // Most block palettes fit 4 to 6 bits. Constant shifts and word
+    // lengths allow the compiler to unpack several entries at once.
+    #[inline(always)]
+    fn unpack(data: &[i64], out: &mut [u16], bits: usize) {
+        for (word, indices) in data.iter().zip(out.chunks_mut(64 / bits)) {
+            for (i, v) in indices.iter_mut().enumerate() {
+                *v = ((*word as u64 >> (i * bits)) & ((1 << bits) - 1)) as u16;
+            }
         }
+    }
+    match bits {
+        4 => unpack(data, out, 4),
+        5 => unpack(data, out, 5),
+        6 => unpack(data, out, 6),
+        _ => unpack(data, out, bits),
     }
     Some(palette.len())
 }
@@ -5598,22 +5465,33 @@ fn lod_light_layers(sections: &[(i32, &Tag)], layout: ColumnLayout, sky_light: b
         );
     }
     let mut light = vec![0u8; layout.sections() * 4096].into_boxed_slice();
-    let mut above = [if sky_light { 15u8 } else { 0 }; 256];
-    let nibble = |data: &[u8], index: usize| (data[index / 2] >> ((index & 1) * 4)) & 15;
+    // Keep inherited sky in the high nibble. Missing layers are common in
+    // both open sky and deep terrain and need only sixteen row copies.
+    let mut above = [if sky_light { 0xf0u8 } else { 0 }; 256];
     for si in (0..layout.sections()).rev() {
         let (sky, block) = layers[si];
         let section = &mut light[si * 4096..(si + 1) * 4096];
-        for (index, value) in section.iter_mut().enumerate() {
-            *value = sky.map_or(above[index & 255], |data| nibble(data, index)) << 4
-                | block.map_or(0, |data| nibble(data, index));
+        if let Some(data) = sky {
+            for (&byte, pair) in data.iter().zip(section.as_chunks_mut::<2>().0) {
+                *pair = [byte << 4, byte & 0xf0];
+            }
+            // Missing sky layers inherit the bottom row of this section.
+            above.copy_from_slice(&section[..256]);
+        } else {
+            for row in section.chunks_exact_mut(256) {
+                row.copy_from_slice(&above);
+            }
         }
-        // Missing sky layers inherit the bottom layer above, as load_light does.
-        for (index, value) in above.iter_mut().enumerate() {
-            *value = section[index] >> 4;
+        if let Some(data) = block {
+            for (&byte, pair) in data.iter().zip(section.as_chunks_mut::<2>().0) {
+                pair[0] |= byte & 15;
+                pair[1] |= byte >> 4;
+            }
         }
     }
     light
 }
+#[cfg(test)]
 fn lod_face_light(light: &[u8], x: usize, y: usize, z: usize) -> u16 {
     let index = y * 256 + z * 16 + x;
     let mut sky = light[index] >> 4;
@@ -5632,6 +5510,32 @@ fn lod_face_light(light: &[u8], x: usize, y: usize, z: usize) -> u16 {
         }
     }
     u16::from(sky) << 4 | u16::from(block) << 12
+}
+// Compute six-neighbour light over contiguous 16-block rows. Sky and
+// block light can come from different faces. Keep their maxima separate.
+fn lod_face_section(light: &[u8], start: usize, out: &mut [u8; 4096]) {
+    let rows = light.as_chunks::<16>().0;
+    for (row, faces) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let i = start / 16 + row;
+        let center = rows[i];
+        let mut left = center;
+        let mut right = center;
+        left.copy_within(..15, 1);
+        right.copy_within(1.., 0);
+        let back = if row % 16 == 0 { center } else { rows[i - 1] };
+        let front = if row % 16 == 15 { center } else { rows[i + 1] };
+        let below = if i < 16 { center } else { rows[i - 16] };
+        let above = rows.get(i + 16).copied().unwrap_or(center);
+        for x in 0..16 {
+            let mut sky = center[x];
+            let mut block = center[x] & 15;
+            for v in [left[x], right[x], back[x], front[x], below[x], above[x]] {
+                sky = sky.max(v);
+                block = block.max(v & 15);
+            }
+            faces[x] = (sky & 0xf0) | block;
+        }
+    }
 }
 fn decode_lod_surfaces(
     root: &NamedTag,
@@ -5661,9 +5565,17 @@ fn decode_lod_surfaces(
             spans: crate::lod::Spans::new(),
         }));
     let mut water = [None; 256];
+    let mut plants = [None; 256];
+    #[derive(Clone, Copy)]
+    enum Placement {
+        Terrain,
+        Ground,
+        Hanging,
+    }
     let light = lod_light_layers(&sections, layout, sky_light);
     let mut states = BTreeMap::new();
     let mut indices = [0u16; 4096];
+    let mut faces = [0u8; 4096];
     for (section_y, section) in sections {
         if let Some(blocks) = section.get("block_states") {
             let Tag::List(palette) = blocks.get("palette")? else {
@@ -5680,35 +5592,54 @@ fn decode_lod_surfaces(
                             .id(&descriptor)
                             .or_else(|| assets.registry.default_state(&descriptor.name))
                     });
-                    Some(state.map(|state| {
+                    Some(state.and_then(|state| {
                         let properties = assets.properties.heightmap_state(state);
                         let fluid = matches!(
                             descriptor.name.as_str(),
                             "minecraft:water" | "minecraft:lava"
                         );
-                        // Chorus is thin and non-solid but still far-End detail.
-                        let chorus = matches!(
-                            descriptor.name.as_str(),
-                            "minecraft:chorus_plant" | "minecraft:chorus_flower"
-                        );
+                        let visible = crate::lod::visible_non_solid(&descriptor.name);
                         let solid = properties.blocks_motion_in_heightmap();
-                        // Kelp and seagrass: the water they hold. Left out, the
-                        // water stopped short where they reach the surface.
+                        // Keep the original model and its water together.
+                        // A dry blossom is attached after its support is known.
                         match water_state {
                             Some(water) if !fluid && !solid && properties.has_fluid() => {
-                                (water, true, true)
+                                let model = if crate::lod::water_plant(&descriptor.name) {
+                                    state
+                                } else {
+                                    water
+                                };
+                                Some((model, Some(water), Placement::Terrain))
                             }
-                            _ => (state, fluid, fluid || solid || chorus),
+                            _ if crate::lod::hanging_plant(&descriptor.name) => {
+                                Some((state, None, Placement::Hanging))
+                            }
+                            _ if fluid || solid || visible => {
+                                Some((state, fluid.then_some(state), Placement::Terrain))
+                            }
+                            _ if crate::lod::surface_plant(&descriptor.name) => {
+                                Some((state, None, Placement::Ground))
+                            }
+                            _ => None,
                         }
                     }))
                 })
                 .collect::<Option<_>>()?;
             let length = lod_palette_indices(blocks, &mut indices, 4)?;
-            if indices.iter().any(|&index| usize::from(index) >= length) {
+            // A singleton produced only zeroes. At full code-space
+            // occupancy every representable index is already valid.
+            if length != 1
+                && (length < 16 || !length.is_power_of_two())
+                && indices
+                    .iter()
+                    .copied()
+                    .max()
+                    .is_some_and(|index| usize::from(index) >= length)
+            {
                 return None;
             }
             // The air above the ground, mostly: nothing here is far terrain.
-            if !palette.iter().flatten().any(|&(_, _, kept)| kept) {
+            if palette.iter().all(Option::is_none) {
                 continue;
             }
             // Each 4x4x4 cell's biome; 0 where the section's biomes do not say.
@@ -5728,21 +5659,58 @@ fn decode_lod_surfaces(
                     *biome = ids.get(usize::from(*biome)).copied().unwrap_or(0);
                 }
             }
+            // A dark section with dark adjacent faces needs no six-way
+            // light checks. Include both neighbouring rows at the seam.
+            let start = (section_y * 16 - layout.min_y()) as usize * 256;
+            let dark = light[start.saturating_sub(256)..(start + 4352).min(light.len())]
+                .iter()
+                .all(|&v| v == 0);
+            if !dark {
+                lod_face_section(&light, start, &mut faces);
+            }
             for z in 0..16 {
                 for x in 0..16 {
                     let cell = z * 16 + x;
                     let column = &mut columns[cell];
-                    for y in (0..16).rev() {
-                        let Some((state, fluid, true)) =
-                            palette[usize::from(indices[y * 256 + cell])]
-                        else {
+                    let mut next = 16;
+                    while next > 0 {
+                        let y = next - 1;
+                        let at = y * 256 + cell;
+                        let index = indices[at];
+                        // Dark, uniform four-block runs in one biome cell
+                        // contribute exactly one span, including across seams.
+                        next = if dark
+                            && y % 4 == 3
+                            && indices[at - 256] == index
+                            && indices[at - 512] == index
+                            && indices[at - 768] == index
+                        {
+                            y - 3
+                        } else {
+                            y
+                        };
+                        let Some((state, fluid, placement)) = palette[usize::from(index)] else {
                             continue;
                         };
+                        if matches!(placement, Placement::Ground) {
+                            if column.surface.is_none() {
+                                let base = section_y * 16 + next as i32;
+                                let upper = if next < y {
+                                    Some(state)
+                                } else {
+                                    plants[cell].and_then(|(at, block, _)| {
+                                        (at == base + 1).then_some(block)
+                                    })
+                                };
+                                plants[cell] = Some((base, state, upper));
+                            }
+                            continue;
+                        }
                         let biome = cell_biomes[(y / 4) * 16 + (z / 4) * 4 + x / 4];
                         let height = section_y * 16 + y as i32 + 1;
-                        if column.surface.is_none() {
-                            if fluid {
-                                water[cell].get_or_insert((height, state));
+                        if column.surface.is_none() && matches!(placement, Placement::Terrain) {
+                            if let Some(source) = fluid {
+                                water[cell].get_or_insert((height, source));
                             } else {
                                 column.surface = Some(crate::lod::Surface {
                                     height,
@@ -5752,9 +5720,13 @@ fn decode_lod_surfaces(
                                 });
                             }
                         }
-                        let light =
-                            lod_face_light(&light, x, (height - 1 - layout.min_y()) as usize, z);
-                        let min = (height - 1) as i16;
+                        let light = if dark {
+                            0
+                        } else {
+                            let v = u16::from(faces[y * 256 + cell]);
+                            (v & 0xf0) | (v << 12)
+                        };
+                        let min = (section_y * 16 + next as i32) as i16;
                         let max = height as i16;
                         if let Some(previous) = column.spans.last_mut()
                             && previous.min == max
@@ -5779,70 +5751,36 @@ fn decode_lod_surfaces(
     // Spans are pushed top down, so the reverse puts the topmost last, as
     // `Column::from_chunk` leaves them. Water keeps the chunk's own light,
     // a level less per block, as the generator's far columns shade it.
-    for column in &mut *columns {
+    for (column, plant) in columns.iter_mut().zip(plants) {
         column.spans.reverse();
+        if let Some((y, state, upper)) = plant
+            && column.surface.is_some_and(|s| s.height == y)
+        {
+            column.add_surface_plant(state, upper);
+        }
     }
     Some(Arc::from(columns))
 }
 
 impl SaveDir {
-    /// `lod_surfaces`, decoded once for all far sampling threads: each saved
-    /// chunk lies under far tiles of several levels, sampled on any thread.
-    fn lod_surfaces_shared(
-        &self,
-        x: i32,
-        z: i32,
-        assets: &crate::assets::Assets,
-        biomes: &Biomes,
-    ) -> Option<LodSurfaces> {
-        if let Some((at, columns)) = self.lod_decoded.lock().unwrap().chunks.get(&(x, z))
-            && at.elapsed() < LOD_DECODED_TTL
-        {
-            return Some(columns.clone());
-        }
-        let columns = self.lod_surfaces(x, z, assets, biomes)?;
-        let mut decoded = self.lod_decoded.lock().unwrap();
-        let fresh = (std::time::Instant::now(), columns.clone());
-        if decoded.chunks.insert((x, z), fresh).is_none() {
-            decoded.order.push_back((x, z));
-            while decoded.order.len() > LOD_DECODED {
-                if let Some(old) = decoded.order.pop_front() {
-                    decoded.chunks.remove(&old);
-                }
-            }
-        }
-        Some(columns)
-    }
-    fn lod_surfaces(
-        &self,
-        x: i32,
-        z: i32,
-        assets: &crate::assets::Assets,
-        biomes: &Biomes,
-    ) -> Option<LodSurfaces> {
-        let root = match self.far_chunk(x, z, assets.registry, biomes)? {
-            BackendChunk::Chunk(chunk) => encode_with(
-                &chunk,
-                assets.registry,
-                biomes,
-                self.tables.get().map(|tables| &**tables),
-                self.shape,
-            ),
-            BackendChunk::Tag(root) => root,
-        };
-        // Proto saves may still be missing decoration from their neighbors.
-        if text(root.tag.get("Status"))
-            .is_some_and(|status| status != "minecraft:full" && status != "full")
-        {
-            return None;
-        }
-        decode_lod_surfaces(
-            &root,
-            assets,
-            biomes,
-            self.shape.column(),
-            self.shape.sky_light,
-        )
+    /// What the generator takes from the world beyond the dimension's folder: the world's seed and
+    /// generation settings, as a short digest (empty for a world that has none).
+    fn world_generation(&self) -> String {
+        use sha2::Digest;
+        // The world is the parent of this folder's `dimensions/` (as in `DatafixContext::of`):
+        // a dimension id with a path (`moon:system/planet`) puts the folder deeper than three
+        // ancestors below the world.
+        self.root
+            .ancestors()
+            .find(|at| at.file_name().is_some_and(|name| name == "dimensions"))
+            .and_then(|dimensions| dimensions.parent())
+            .and_then(world_gen_settings)
+            .map_or_else(String::new, |settings| {
+                sha2::Sha256::digest(format!("{settings:?}"))
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            })
     }
 }
 
@@ -5861,18 +5799,38 @@ impl<G: ChunkGenerator> ChunkGenerator for Persistent<G> {
     }
     fn lod_sampler(self: Arc<Self>) -> Box<dyn crate::streaming::LodSampler> {
         let inner = ChunkGenerator::lod_sampler(self.inner.clone());
-        let generated = Arc::new(crate::lod::cache::DiskCache::new(
-            self.save.root.join("data/horizon_far_terrain"),
-            crate::lod::cache::build_key(self.registry.registry.len(), self.biomes.list.len()),
-        ));
-        let bake = crate::lod::bake::LodBake::open(
+        let caches = crate::lod_net::caches();
+        let budget = crate::lod::budget::Budget::open(
+            &self.save.root,
+            caches.total,
+            estimate_disk_space,
+            LOW_DISK_SPACE,
+        );
+        let summaries = self.save.keep_far_summaries(&self.registry, &self.biomes);
+        summaries.compact.set_budget(&budget);
+        summaries.footprints.set_budget(&budget);
+        let tables = summaries.tables;
+        let fingerprint = crate::lod::bake::fingerprint(
             &self.save.root,
             self.save.shape,
             self.registry.registry.len(),
             self.biomes.list.len(),
-        )
-        .map(Arc::new);
+            &format!("{}:{tables:016x}", self.save.world_generation()),
+        );
+        let generated = Arc::new(crate::lod::cache::DiskCache::generated(
+            self.save.root.join("data/horizon_far_terrain"),
+            fingerprint.as_deref(),
+        ));
+        generated.set_budget(&budget);
+        let bake = fingerprint
+            .and_then(|key| crate::lod::bake::LodBake::open_for(&self.save.root, key, caches.disk));
+        if let Some(bake) = &bake {
+            bake.set_budget(&budget);
+        }
         Box::new(SavedLodSampler {
+            hanging: crate::lod::HangingStates::new(self.registry.registry),
+            stop: Arc::default(),
+            seen: self.save.far_changes().end(),
             generator: self,
             inner,
             cache: Default::default(),
