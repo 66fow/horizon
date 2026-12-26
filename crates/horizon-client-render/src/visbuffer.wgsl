@@ -84,7 +84,7 @@ struct VisIdOut {
         return out;
     }
     let position = bitcast<vec3<f32>>(s.c.p);
-    out.clip = fade_depth(globals.view_proj * vec4(position + origin.xyz, 1.0), origin.w);
+    out.clip = fade_depth(globals.view_proj * vec4(position + origin.xyz, 1.0), origin.w, (position + origin.xyz).xz);
     out.id = vis_id(page, s);
     return out;
 }
@@ -118,7 +118,7 @@ struct VisCutoutOut {
     let uv = vec2(s.c.r.x & 0xffffu, s.c.r.x >> 16u);
     let light = vec2((s.c.r.y >> 16u) & 0xffu, s.c.r.y >> 24u);
     let pos = position + origin.xyz;
-    out.clip = fade_depth(globals.view_proj * vec4(pos, 1.0), origin.w);
+    out.clip = fade_depth(globals.view_proj * vec4(pos, 1.0), origin.w, pos.xz);
     out.id = vis_id(page, s);
     out.uv = terrain_uv(uv, origin.w);
     out.layer = layer;
