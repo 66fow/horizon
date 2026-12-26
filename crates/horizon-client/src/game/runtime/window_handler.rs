@@ -467,7 +467,10 @@ impl Game<'_> {
         }
         #[cfg(target_os = "ios")]
         if let Some(mut wait) = self.redraw_finished.take() {
-            wait.lap("ios_redraw_to_idle");
+            if wait.woke {
+                wait.phase.lap("ios_wake_to_idle");
+            }
+            wait.total.lap("ios_redraw_to_idle");
         }
         super::loading_screen::follow_window_size(self.window.as_deref(), self.renderer.as_mut());
         #[cfg(target_os = "ios")]
@@ -629,7 +632,36 @@ impl Game<'_> {
     }
 }
 
+// Keep the original aggregate and nest its phases. No extra redraw or timer.
+#[cfg(target_os = "ios")]
+pub(super) struct RedrawInterval {
+    total: horizon_client::spans::Laps,
+    phase: horizon_client::spans::Laps,
+    woke: bool,
+}
+
+#[cfg(target_os = "ios")]
+impl RedrawInterval {
+    pub(super) fn start() -> Self {
+        Self {
+            total: horizon_client::spans::laps(),
+            phase: horizon_client::spans::laps(),
+            woke: false,
+        }
+    }
+}
+
 impl ApplicationHandler for Game<'_> {
+    #[cfg(target_os = "ios")]
+    fn new_events(&mut self, _: &ActiveEventLoop, _: winit::event::StartCause) {
+        if let Some(wait) = &mut self.redraw_finished
+            && !wait.woke
+        {
+            wait.phase.lap("ios_redraw_to_wake");
+            wait.woke = true;
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             #[cfg(target_os = "ios")]
@@ -707,6 +739,7 @@ impl ApplicationHandler for Game<'_> {
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         self.redraw_requested = None;
         self.redraw_finished = None;
+        self.ios_pending_ime_show = false;
         self.ios_redraw_retry = false;
         // A system interruption may suspend before UIKit cancels every finger.
         // Use the window's normal focus-loss cleanup even on the legacy lifecycle.
