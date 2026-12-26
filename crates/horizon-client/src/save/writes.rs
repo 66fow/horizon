@@ -13,6 +13,8 @@ pub(super) struct Writer {
 /// Writes still queued or running, with a condition to wait for none.
 #[derive(Default)]
 pub(super) struct Outstanding {
+    pub(super) far: super::far_changes::FarChanges,
+    pub(super) summaries: std::sync::OnceLock<Arc<super::far_summaries::FarSummaries>>,
     count: Mutex<usize>,
     chunks: AtomicUsize,
     pub(super) error: Mutex<Option<String>>,
@@ -51,6 +53,9 @@ impl SaveDir {
                     pending.insert((folder, key.0, key.1), (seq, record.clone()));
                     batch.push((key, record, seq));
                 }
+            }
+            if folder == Folder::Region {
+                self.far_saved(batch.iter().map(|(key, _, _)| *key));
             }
             // After the pending writes: a search reads the new chunks from here on.
             self.outstanding
