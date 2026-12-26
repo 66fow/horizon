@@ -453,9 +453,11 @@ impl Game<'_> {
     /// the writer is waited for too: the level's chunks, entities and attachments are on disk
     /// when this returns.
     fn save_level_pass(&mut self, drain: bool, durable: bool) -> Result<()> {
+        let mut phases = horizon_client::spans::laps();
         self.admit_level_save()?;
         self.save_border();
         self.save_chunk_tickets()?;
+        phases.lap("autosave_border_tickets");
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match self
@@ -474,21 +476,27 @@ impl Game<'_> {
                 horizon_client::streaming::SaveStep::Pending => unreachable!(),
             }
         }
+        phases.lap("autosave_generation");
         let keys: Vec<_> = self.world.modified.iter().copied().collect();
         self.save.save_attachments(&self.world.attachments)?;
+        phases.lap("autosave_keys_attachments");
         for key in &keys {
             self.world.modified.remove(key);
         }
         let chunks = self.with_entities(keys.iter().filter_map(|k| self.world.chunks.get(k)));
         self.native_full_chunk_snapshots(&chunks);
+        phases.lap("autosave_chunk_snapshot");
         self.save
             .save_later(&chunks, self.pack.assets.registry, world_biomes!(self))?;
         // Prepare entities while the chunk writer runs, then use one barrier.
         if !drain {
             self.world.modified.autosaved(&keys, Instant::now());
         }
+        phases.lap("autosave_chunk_queue");
         self.save_entities(false)?;
+        phases.lap("autosave_entities");
         self.save_raids();
+        phases.lap("autosave_raids");
         if durable {
             self.save.flush()?;
         }
