@@ -202,6 +202,7 @@ impl Bobby {
 /// One level's stored terrain, shared by the far-terrain threads. A chunk
 /// it doesn't have comes from Bobby's cache.
 pub struct ServerTerrain {
+    hanging: crate::lod::HangingStates,
     dir: PathBuf,
     bobby: Option<Bobby>,
     state: Mutex<State>,
@@ -214,7 +215,16 @@ impl ServerTerrain {
     }
 
     pub fn with_bobby(dir: PathBuf, bobby: Option<Bobby>) -> Arc<Self> {
+        Self::with_models(dir, bobby, Default::default())
+    }
+
+    pub fn with_models(
+        dir: PathBuf,
+        bobby: Option<Bobby>,
+        hanging: crate::lod::HangingStates,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            hanging,
             dir,
             bobby,
             state: Mutex::default(),
@@ -612,7 +622,7 @@ impl LodSampler for Sampler {
             let width = width.max(1) as usize;
             let lx = (x & 15) as usize & !(width - 1);
             let lz = (z & 15) as usize & !(width - 1);
-            return Column::reduced(&chunk, lx, lz, width);
+            return Column::reduced_with(&self.terrain.hanging, &chunk, lx, lz, width);
         }
         // Only over a cell the server sent most of, as `Column::reduced`
         // keeps what fills half a cell: one chunk drawn as a whole cell stood
@@ -628,7 +638,7 @@ impl LodSampler for Sampler {
         (count * 2 >= (side * side) as usize)
             .then(|| nearest.and_then(|(cx, cz)| self.terrain.chunk(cx, cz)))
             .flatten()
-            .map(|chunk| Column::reduced(&chunk, 0, 0, 16))
+            .map(|chunk| Column::reduced_with(&self.terrain.hanging, &chunk, 0, 0, 16))
             .unwrap_or_default()
     }
 }
