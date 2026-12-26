@@ -187,6 +187,12 @@ pub type LodDetail = ((i32, i32), Arc<[crate::lod::Column; 256]>);
 
 /// Independent, thread-owned far-terrain sampling state.
 pub trait LodSampler: Send {
+    /// The owning view is going away. Long batches may stop at a complete
+    /// chunk boundary. Never publish a partial tile or a placeholder.
+    fn set_stop_flag(&mut self, _stop: Arc<std::sync::atomic::AtomicBool>) {}
+    /// A source producing detail independently of requests can wake the
+    /// coordinator after publishing a result. Its queue owns the data.
+    fn set_detail_waker(&mut self, _wake: Box<dyn Fn() + Send + Sync>) {}
     /// Independent sampling state; native detail generation stays with the owner.
     fn fork(&self) -> Option<Box<dyn LodSampler>> {
         None
@@ -194,6 +200,11 @@ pub trait LodSampler: Send {
     fn request_detail(&mut self, _chunks: &[(i32, i32)], _center: [i32; 2]) {}
     fn drain_details(&mut self) -> Vec<LodDetail> {
         Vec::new()
+    }
+    /// Offer ready detail before any optional cache work. A false
+    /// return stops delivery when the owning view has closed.
+    fn visit_details(&mut self, visit: &mut dyn FnMut(LodDetail) -> bool) -> bool {
+        self.drain_details().into_iter().all(visit)
     }
     /// A loaded chunk's summary, made on the far-terrain worker.
     fn observed(&mut self, _key: (i32, i32), _columns: &Arc<[crate::lod::Column; 256]>) {}
@@ -206,6 +217,19 @@ pub trait LodSampler: Send {
     }
     fn reduced_column(&mut self, x: i32, z: i32, _width: i32) -> crate::lod::Column {
         self.column(x, z)
+    }
+    /// A render grid and the cells with final detail, in row order for a
+    /// 16 x 16 tile. Leave all bits clear for previews. The last flag is
+    /// true only when some of that detail came from the save. A warm
+    /// procedural cache can supply final detail without that guarantee.
+    fn grid_with_detail(
+        &mut self,
+        x: i32,
+        z: i32,
+        stride: i32,
+        side: usize,
+    ) -> (Vec<crate::lod::Column>, [u64; 4], bool) {
+        (self.grid(x, z, stride, side), [0; 4], false)
     }
     /// `side` x `side` columns from (`x`, `z`), `stride` blocks apart; none
     /// when sampling failed and should be tried again later.
@@ -229,6 +253,14 @@ pub trait LodSource: Send + Sync {
     /// kept terrain): tiles sampled without one are sampled again.
     fn keeps_observed(&self) -> bool {
         false
+    }
+    /// How many sampling threads it wants, when not what the machine's cores
+    /// give (`lod::sampling_threads`): a source whose samplers wait for a
+    /// server's reply, one request each, takes no CPU while they wait, so a
+    /// machine with few cores still keeps as many requests waiting as the
+    /// server allows.
+    fn waiting_samplers(&self) -> Option<usize> {
+        None
     }
 }
 struct GeneratorSampler<G: ChunkGenerator> {
