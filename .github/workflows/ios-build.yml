@@ -16,7 +16,9 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Keep the running IPA build and queue later requests for the same ref.
+  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
