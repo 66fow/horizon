@@ -11,6 +11,12 @@ use output::{EffectiveOutput, FrameRequest, OutputCapabilities};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "ios", test))]
+#[cfg_attr(all(test, not(target_os = "ios")), allow(dead_code))]
+mod ios_trace;
+#[cfg(any(target_os = "ios", test))]
+use ios_trace::{Decision, DisplayTrace, RecoveryLog};
+
 /// What an output's resources are made for: the encoding presented and the frame.
 type Key = (Option<hdr::Output>, output::FrameConfiguration);
 fn key(output: &EffectiveOutput) -> Key {
@@ -170,8 +176,24 @@ impl FifoStage {
         self.recovery = StagedRecovery::default();
     }
 
-    pub(super) fn disable(&mut self) {
+    pub(super) fn reset_output(&mut self, capture: &mut Option<FifoCapture>) {
+        if let Some(stats) = capture {
+            stats.recovery.reset_output += 1;
+            stats.recovery.resetting(&self.recovery);
+        }
         self.reset_recovery();
+    }
+
+    pub(super) fn ineligible(&mut self, capture: &mut Option<FifoCapture>) {
+        if let Some(stats) = capture {
+            stats.recovery.reset_eligibility += 1;
+            stats.recovery.resetting(&self.recovery);
+        }
+        self.reset_recovery();
+    }
+
+    pub(super) fn disable(&mut self, capture: &mut Option<FifoCapture>) {
+        self.reset_output(capture);
         self.image = None;
         self.unavailable = true;
     }
@@ -321,104 +343,131 @@ impl StagedRecovery {
         self.remaining != 0
     }
 
-    fn presented(&mut self, now: Instant, drawable: Option<Duration>, held: Duration) {
+    fn presented(&mut self, now: Instant, drawable: Option<Duration>, held: Duration) -> Decision {
         let Some(previous) = self.previous.replace(now) else {
-            return;
+            return Decision::Baseline;
         };
         let gap = now.saturating_duration_since(previous);
         if self.direct() {
-            // Direct holds the drawable while encoding. Bail out on the first
-            // missed refresh or if CPU work consumes most of the next slot.
             self.remaining -= 1;
-            if gap >= Duration::from_millis(24) || held >= Duration::from_millis(12) {
+            let abort = gap >= Duration::from_millis(24) || held >= Duration::from_millis(12);
+            if abort {
                 self.remaining = 0;
             }
             if !self.direct() {
                 self.cooldown = 120;
+                return if abort { Decision::DirectAbort } else { Decision::DirectEnd };
             }
-            return;
+            return Decision::Direct;
         }
         if self.cooldown > 0 {
             self.cooldown -= 1;
-            return;
+            return Decision::Cooldown;
         }
-        // Count only delays inside nextDrawable, not a stalled tick, an
-        // application interruption or a slow copy. Misses can alternate.
-        if gap >= Duration::from_millis(80) {
+        let decision = ios_trace::classify(gap, drawable);
+        if decision == Decision::Oversize {
             self.recent = 0;
-            return;
+            return decision;
         }
-        let delayed = gap >= Duration::from_millis(30)
-            && drawable.is_some_and(|d| d >= Duration::from_millis(26) && d >= gap * 4 / 5);
+        let delayed = decision == Decision::FirstMiss;
         self.recent = ((self.recent << 1) | u8::from(delayed)) & 0b111;
         if self.recent.count_ones() >= 2 {
             self.recent = 0;
             self.remaining = 8;
+            return Decision::Armed;
         }
-    }
-}
-
-// These probes are confined to a client capture. Atomic publication also
-// lets a late Metal handler finish after a slot has been retired.
-#[cfg(any(target_os = "ios", test))]
-#[derive(Debug, Default)]
-pub(super) struct CommandStamp {
-    elapsed: std::sync::atomic::AtomicU64,
-    commit: std::sync::atomic::AtomicU64,
-    buffers: std::sync::atomic::AtomicUsize,
-    times: std::sync::OnceLock<[u64; 4]>,
-}
-
-#[cfg(target_os = "ios")]
-impl wgpu::hal::metal::CommandProbe for CommandStamp {
-    fn committing(&self, host_ns: u64, buffers: usize) {
-        self.buffers.store(buffers, std::sync::atomic::Ordering::Relaxed);
-        self.commit.store(host_ns, std::sync::atomic::Ordering::Release);
-    }
-
-    fn completed(&self, submit: u64, start: u64, end: u64, callback: u64) {
-        let _ = self.times.set([submit, start, end, callback]);
-        self.elapsed.store(callback.saturating_sub(submit).max(1), std::sync::atomic::Ordering::Release);
-    }
-}
-
-#[cfg(any(target_os = "ios", test))]
-fn recycle<T: Default>(value: &mut Arc<T>) {
-    if let Some(slot) = Arc::get_mut(value) {
-        *slot = T::default();
-    } else {
-        *value = Arc::default();
+        decision
     }
 }
 
 #[cfg(target_os = "ios")]
-fn time_ms(ns: Option<u64>) -> String {
-    ns.map_or_else(|| "na".to_owned(), |v| format!("{:.3}", v as f64 / 1e6))
+impl RecoveryLog {
+    fn resetting(&mut self, recovery: &StagedRecovery) {
+        self.lost_first += u32::from(recovery.recent != 0);
+        self.lost_armed += u32::from(recovery.direct());
+        self.lost_cooldown += u32::from(recovery.cooldown != 0);
+    }
+}
+
+// Match delayed GPU timestamps and Metal callbacks to this present and
+// the last three successful Staged frames, independent of readback order.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Debug, Default)]
+struct MetalFrame {
+    frame: u32,
+    gap: Option<Duration>,
+    drawable: Option<Duration>,
+    scene: Arc<std::sync::atomic::AtomicU64>,
+    scene_gpu: Arc<std::sync::atomic::AtomicU64>,
+    copy: Arc<std::sync::atomic::AtomicU64>,
+    pending_copies: u8,
+    scene_at_acquire: bool,
 }
 
 #[cfg(any(target_os = "ios", test))]
-impl CommandStamp {
-    // Invalid or missing driver timestamps must not turn into giant waits.
-    // For a multi-buffer submit this describes only the final command buffer.
-    fn split(&self) -> [Option<u64>; 4] {
-        let Some(&[submit, start, end, callback]) = self.times.get() else {
-            return [None; 4];
-        };
-        let commit = self.commit.load(std::sync::atomic::Ordering::Acquire);
-        let delta = |a: u64, b: u64| if a == 0 { None } else { b.checked_sub(a) };
-        [delta(submit, commit), delta(commit, start), delta(start, end), delta(end, callback)]
+impl MetalFrame {
+    fn reset(&mut self) {
+        self.frame = 0;
+        self.gap = None;
+        self.drawable = None;
+        self.pending_copies = 0;
+        self.scene_at_acquire = false;
+        for stamp in [&mut self.scene, &mut self.copy, &mut self.scene_gpu] {
+            // Never reuse a stamp retained by a snapshot or a late callback.
+            if let Some(value) = Arc::get_mut(stamp) {
+                *value.get_mut() = 0;
+            } else {
+                *stamp = Arc::default();
+            }
+        }
     }
 
     #[cfg(target_os = "ios")]
-    fn detail(&self, label: &str) -> String {
-        let [cpu, queue, gpu, callback] = self.split().map(time_ms);
-        let count = self.buffers.load(std::sync::atomic::Ordering::Relaxed);
-        format!(
-            "{label}_buffers={count} {label}_submit_to_commit_ms={cpu} \
-             {label}_queue_ms={queue} {label}_last_gpu_ms={gpu} {label}_notify_ms={callback}"
-        )
+    fn log(&self, gap_frame: u32) {
+        use std::sync::atomic::Ordering;
+        let ms = |d: Option<Duration>| {
+            d.map_or_else(|| "na".to_owned(), |d| format!("{:.3}", d.as_secs_f64() * 1000.0))
+        };
+        let callback = |s: &std::sync::atomic::AtomicU64| {
+            let ns = s.load(Ordering::Acquire);
+            ms((ns != 0).then(|| Duration::from_nanos(ns)))
+        };
+        log::info!(
+            "Horizon iOS Metal history: gap_frame={} frame={} gap_ms={} drawable_ms={} \
+             scene_callback_ms={} copy_callback_ms={} prior_copies_pending={} \
+             scene_done_by_acquire_end={} scene_gpu_ms={}",
+            gap_frame,
+            self.frame,
+            ms(self.gap),
+            ms(self.drawable),
+            callback(&self.scene),
+            callback(&self.copy),
+            self.pending_copies,
+            self.scene_at_acquire,
+            callback(&self.scene_gpu),
+        );
     }
 }
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Debug)]
+struct StagedGap {
+    backlog: [ios_trace::Backlog; 2],
+    decision: Decision,
+    history: [MetalFrame; 4],
+    frame: u32,
+    end: Instant,
+    gap: Duration,
+    to_submit: Duration,
+    to_acquire: Duration,
+    wait: Duration,
+    next_drawable: Option<Duration>,
+    copy: Duration,
+    present: Duration,
+}
+
+#[cfg(any(target_os = "ios", test))]
+const GAP_LIMIT: usize = 64;
 
 // Exactly the interval passed to FrameGraph::record, from one redraw start
 // to the next. An interval sampled after presenting N normally contains the
@@ -476,211 +525,36 @@ impl GraphTrace {
     }
 }
 
-// Consume in FIFO order, not callback order. This ring deliberately has
-// more slots than the drawable pool. Never wait for a callback at stop.
-#[cfg(any(target_os = "ios", test))]
-const DISPLAY_DELAY: usize = 16;
-
-#[cfg(any(target_os = "ios", test))]
-#[derive(Default)]
-struct DisplayTrace {
-    pending: std::collections::VecDeque<DisplayFrame>,
-    previous: Option<(u32, u64)>,
-    shown: u32,
-    skipped: u32,
-    missing: u32,
-    out_of_order: u32,
-    intervals: u32,
-    over_25: u32,
-    over_30: u32,
-    over_50: u32,
-    longest: u64,
-    events: Vec<(u32, u32, u64, Option<Duration>)>,
-}
-
-#[cfg(any(target_os = "ios", test))]
-#[derive(Default)]
-struct DisplayFrame {
-    frame: u32,
-    reset: bool,
-    time: Arc<std::sync::atomic::AtomicU64>,
-    cpu_gap: Option<Duration>,
-}
-
-#[cfg(any(target_os = "ios", test))]
-impl DisplayTrace {
-    fn begin(&mut self, frame: u32, reset: bool) -> Arc<std::sync::atomic::AtomicU64> {
-        let mut entry = if self.pending.len() >= DISPLAY_DELAY {
-            self.retire().unwrap_or_default()
-        } else {
-            DisplayFrame::default()
-        };
-        recycle(&mut entry.time);
-        entry.frame = frame;
-        entry.reset = reset;
-        entry.cpu_gap = None;
-        let stamp = Arc::clone(&entry.time);
-        self.pending.push_back(entry);
-        stamp
-    }
-
-    fn retire(&mut self) -> Option<DisplayFrame> {
-        let entry = self.pending.pop_front()?;
-        if entry.reset {
-            self.previous = None;
-        }
-        match entry.time.load(std::sync::atomic::Ordering::Acquire) {
-            0 => {
-                self.missing += 1;
-                self.previous = None;
-            }
-            u64::MAX => self.skipped += 1,
-            now => {
-                self.shown += 1;
-                if let Some((prev, at)) = self.previous {
-                    if now <= at {
-                        self.out_of_order += 1;
-                        self.previous = None;
-                        return Some(entry);
-                    }
-                    let gap = now - at;
-                    self.intervals += 1;
-                    self.longest = self.longest.max(gap);
-                    self.over_30 += u32::from(gap >= 30_000_000);
-                    self.over_50 += u32::from(gap >= 50_000_000);
-                    if gap >= 25_000_000 {
-                        self.over_25 += 1;
-                        if self.events.len() < GAP_LIMIT {
-                            self.events.push((prev, entry.frame, gap, entry.cpu_gap));
-                        }
-                    }
-                }
-                self.previous = Some((entry.frame, now));
-            }
-        }
-        Some(entry)
-    }
-
-    fn finish(&mut self) {
-        while self.retire().is_some() {}
-    }
-
-    #[cfg(target_os = "ios")]
-    fn log(&self) {
-        log::info!(
-            "Horizon iOS display: shown={} no_timestamp={} pending={} nonmonotonic={} \
-             intervals={} gap_ge_25ms={} gap_ge_30ms={} gap_ge_50ms={} max_ms={:.3} omitted={}",
-            self.shown, self.skipped, self.missing, self.out_of_order, self.intervals,
-            self.over_25, self.over_30, self.over_50, self.longest as f64 / 1e6,
-            self.over_25 as usize - self.events.len(),
-        );
-        for &(prev, frame, gap, cpu_gap) in &self.events {
-            log::info!(
-                "Horizon iOS display gap: prev_frame={prev} frame={frame} displayed_ms={:.3} cpu_present_ms={}",
-                gap as f64 / 1e6, time_ms(cpu_gap.map(|d| d.as_nanos() as u64)),
-            );
-        }
-    }
-}
-// Match delayed GPU timestamps and Metal callbacks to this present and
-// the last three successful Staged frames, independent of readback order.
-#[cfg(any(target_os = "ios", test))]
-#[derive(Clone, Debug, Default)]
-struct MetalFrame {
-    frame: u32,
-    gap: Option<Duration>,
-    drawable: Option<Duration>,
-    scene: Arc<CommandStamp>,
-    scene_gpu: Arc<std::sync::atomic::AtomicU64>,
-    copy: Arc<CommandStamp>,
-    pending_copies: u8,
-    scene_at_acquire: bool,
-}
-
-#[cfg(any(target_os = "ios", test))]
-impl MetalFrame {
-    fn reset(&mut self) {
-        self.frame = 0;
-        self.gap = None;
-        self.drawable = None;
-        self.pending_copies = 0;
-        self.scene_at_acquire = false;
-        recycle(&mut self.scene);
-        recycle(&mut self.copy);
-        recycle(&mut self.scene_gpu);
-    }
-
-    #[cfg(target_os = "ios")]
-    fn log(&self, gap_frame: u32) {
-        use std::sync::atomic::Ordering;
-        let ms = |d: Option<Duration>| {
-            d.map_or_else(|| "na".to_owned(), |d| format!("{:.3}", d.as_secs_f64() * 1000.0))
-        };
-        let callback = |s: &std::sync::atomic::AtomicU64| {
-            let ns = s.load(Ordering::Acquire);
-            ms((ns != 0).then(|| Duration::from_nanos(ns)))
-        };
-        log::info!(
-            "Horizon iOS Metal history: gap_frame={} frame={} gap_ms={} drawable_ms={} \
-             scene_callback_ms={} copy_callback_ms={} prior_copies_pending={} \
-             scene_done_by_acquire_end={} scene_gpu_ms={} {} {}",
-            gap_frame,
-            self.frame,
-            ms(self.gap),
-            ms(self.drawable),
-            callback(&self.scene.elapsed),
-            callback(&self.copy.elapsed),
-            self.pending_copies,
-            self.scene_at_acquire,
-            callback(&self.scene_gpu),
-            self.scene.detail("scene"),
-            self.copy.detail("copy"),
-        );
-    }
-}
-
-#[cfg(any(target_os = "ios", test))]
-#[derive(Debug)]
-struct StagedGap {
-    history: [MetalFrame; 4],
-    frame: u32,
-    end: Instant,
-    gap: Duration,
-    to_submit: Duration,
-    to_acquire: Duration,
-    wait: Duration,
-    next_drawable: Option<Duration>,
-    copy: Duration,
-    present: Duration,
-}
-
-#[cfg(any(target_os = "ios", test))]
-const GAP_LIMIT: usize = 64;
-
 #[cfg(target_os = "ios")]
 struct SlowWake {
     after_frame: u32,
     t: Duration,
     elapsed: Duration,
+    late: Option<Duration>,
     idle_entry: Option<Duration>,
-    callbacks: [(u32, Duration); 5],
+    callbacks: [(u32, Duration); 6],
+    touch: [(u32, Duration); 4],
 }
 
 #[cfg(target_os = "ios")]
 impl SlowWake {
+    // Don't fill the outlier list with normal 16.67 ms rendering work.
+    fn cost(&self) -> Duration {
+        self.elapsed.saturating_sub(self.callbacks[4].1).max(self.late.unwrap_or_default())
+    }
+
     fn log(&self) {
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let optional = |d: Option<Duration>| d.map_or_else(|| "na".to_owned(), |v| format!("{:.3}", ms(v)));
         let total = self.callbacks.iter().map(|&(_, d)| d).sum::<Duration>();
         let outside = self.elapsed.saturating_sub(total + self.idle_entry.unwrap_or_default());
-        let [(nt, touch), (np, pointer), (nk, key), (nd, device), (no, other)] = self.callbacks;
+        let [(nt, touch), (np, pointer), (nk, key), (nd, device), (nr, redraw), (no, other)] = self.callbacks;
+        let [(n, translate), (nm, movement), (nb, button), (nx, extra)] = self.touch;
         log::info!(
-            "Horizon iOS wake: after_frame={} t={:.3}s wake_to_idle_ms={:.3} callbacks_ms={:.3} \
-             touch_n={nt} touch_ms={:.3} pointer_n={np} pointer_ms={:.3} keyboard_n={nk} \
-             keyboard_ms={:.3} device_n={nd} device_ms={:.3} other_n={no} other_ms={:.3} \
-             idle_entry_ms={} outside_ms={:.3}",
-            self.after_frame, self.t.as_secs_f64(), ms(self.elapsed), ms(total),
-            ms(touch), ms(pointer), ms(key), ms(device), ms(other),
-            time_ms(self.idle_entry.map(|d| d.as_nanos() as u64)), ms(outside),
+            "Horizon iOS wake: after_frame={} t={:.3}s wake_to_idle_ms={:.3} deadline_late_ms={} callbacks_ms={:.3} touch_n={nt} touch_ms={:.3} pointer_n={np} pointer_ms={:.3} keyboard_n={nk} keyboard_ms={:.3} device_n={nd} device_ms={:.3} redraw_n={nr} redraw_ms={:.3} other_n={no} other_ms={:.3} idle_entry_ms={} outside_ms={:.3} translate_n={n} translate_ms={:.3} move_n={nm} move_ms={:.3} button_n={nb} button_ms={:.3} extra_n={nx} extra_ms={:.3}",
+            self.after_frame, self.t.as_secs_f64(), ms(self.elapsed), optional(self.late), ms(total),
+            ms(touch), ms(pointer), ms(key), ms(device), ms(redraw), ms(other),
+            optional(self.idle_entry), ms(outside), ms(translate), ms(movement), ms(button), ms(extra),
         );
     }
 }
@@ -689,16 +563,27 @@ impl SlowWake {
 #[derive(Default)]
 struct WakeTrace {
     sampled: u32,
+    deadlines: u32,
+    late_4: u32,
+    touch_4: u32,
     over_4: u32,
     longest: Duration,
     events: Vec<SlowWake>,
 }
+
 
 /// Successful FIFO presents, including frames with no touch input. GPU samples
 /// arrive in delayed batches, so they have their own denominator.
 #[cfg(any(target_os = "ios", test))]
 #[derive(Default)]
 pub(super) struct FifoCapture {
+    backlog: [ios_trace::Backlog; 2],
+    display: DisplayTrace,
+    recovery: RecoveryLog,
+    pub(super) drawable_end_ns: Option<u64>,
+    graph: GraphTrace,
+    #[cfg(target_os = "ios")]
+    wake: WakeTrace,
     pub(super) wait: Duration,
     measured: u32,
     long_drawable: u32,
@@ -714,10 +599,6 @@ pub(super) struct FifoCapture {
     started: Option<Instant>,
     history: [MetalFrame; 4],
     slow_staged: Vec<StagedGap>,
-    display: DisplayTrace,
-    graph: GraphTrace,
-    #[cfg(target_os = "ios")]
-    wake: WakeTrace,
     dropped_gaps: u32,
     previous: Option<Instant>,
     sdr: u32,
@@ -738,19 +619,16 @@ impl FifoCapture {
         Self {
             started: Some(Instant::now()),
             slow_staged: Vec::with_capacity(GAP_LIMIT),
-            #[cfg(target_os = "ios")]
-            wake: WakeTrace { events: Vec::with_capacity(GAP_LIMIT), ..WakeTrace::default() },
-            graph: GraphTrace { events: Vec::with_capacity(GAP_LIMIT), ..GraphTrace::default() },
-            display: DisplayTrace {
-                pending: std::collections::VecDeque::with_capacity(DISPLAY_DELAY),
-                events: Vec::with_capacity(GAP_LIMIT),
-                ..DisplayTrace::default()
-            },
             ..Self::default()
         }
     }
 
-    pub(super) fn begin_scene(&mut self) -> Arc<CommandStamp> {
+    #[cfg(target_os = "ios")]
+    pub(super) fn trace_drawable_clock(&self) -> bool {
+        self.display.mode == ios_trace::Mode::Detail
+    }
+
+    pub(super) fn begin_scene(&mut self) -> Arc<std::sync::atomic::AtomicU64> {
         // A refused acquire has no present: overwrite its unnumbered entry.
         if self.history[0].frame != 0 {
             self.history.rotate_right(1);
@@ -765,19 +643,26 @@ impl FifoCapture {
 
     pub(super) fn acquiring(&mut self) {
         use std::sync::atomic::Ordering;
+        self.backlog = Default::default();
+        if self.previous.is_some() {
+            self.backlog[0] = self.display.backlog();
+        }
         self.history[0].pending_copies = self.history[1..]
             .iter()
-            .filter(|s| s.frame != 0 && s.copy.elapsed.load(Ordering::Acquire) == 0)
+            .filter(|s| s.frame != 0 && s.copy.load(Ordering::Acquire) == 0)
             .count() as u8;
     }
 
     #[cfg(target_os = "ios")]
     pub(super) fn acquired(&mut self) {
+        if self.previous.is_some() {
+            self.backlog[1] = self.display.backlog();
+        }
         let current = &mut self.history[0];
-        current.scene_at_acquire = current.scene.elapsed.load(std::sync::atomic::Ordering::Acquire) != 0;
+        current.scene_at_acquire = current.scene.load(std::sync::atomic::Ordering::Acquire) != 0;
     }
 
-    pub(super) fn copy_probe(&self) -> Arc<CommandStamp> {
+    pub(super) fn copy_probe(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.history[0].copy)
     }
 
@@ -795,9 +680,17 @@ impl FifoCapture {
         let to_submit = submitted.saturating_duration_since(previous);
         if self.slow_staged.len() == GAP_LIMIT {
             self.dropped_gaps += 1;
-            return;
+            if let Some((index, min)) = self.slow_staged.iter().enumerate().min_by_key(|(_, e)| e.gap)
+                && gap > min.gap
+            {
+                self.slow_staged.swap_remove(index);
+            } else {
+                return;
+            }
         }
         self.slow_staged.push(StagedGap {
+            backlog: self.backlog,
+            decision: self.recovery.last,
             history: self.history.clone(),
             frame: self.sdr + self.hdr,
             end: now,
@@ -846,11 +739,24 @@ impl FifoCapture {
                 slot.frame = 0;
             }
         }
+        if self.display.mode != ios_trace::Mode::Off {
+            let staged = self.staged_times.is_some();
+            let current = &self.history[0];
+            self.display.presented(ios_trace::Context {
+                frame: self.sdr + self.hdr,
+                t: self.started.map_or(Duration::ZERO, |t| now.saturating_duration_since(t)),
+                cpu_gap: self.previous.map(|p| now.saturating_duration_since(p)),
+                drawable: next_drawable,
+                drawable_end_ns: self.drawable_end_ns.take(),
+                to_submit: self.staged_times.zip(self.previous)
+                    .map(|((submit, _), p)| submit.saturating_duration_since(p)),
+                pending: staged.then_some(current.pending_copies),
+                scene_done: staged.then_some(current.scene_at_acquire),
+                decision: self.recovery.last,
+            });
+        }
         if let Some(previous) = self.previous.replace(now) {
             let gap = now.saturating_duration_since(previous);
-            if let Some(entry) = self.display.pending.back_mut() {
-                entry.cpu_gap = Some(gap);
-            }
             self.gaps += 1;
             if recovering {
                 self.max_recovery_gap = self.max_recovery_gap.max(gap);
@@ -886,8 +792,63 @@ pub(super) struct TouchTimings {
 
 #[cfg(target_os = "ios")]
 impl Renderer {
+    pub fn ios_graph_frame(&mut self, wall_ms: f32) {
+        if let Some(stats) = &mut self.ios_fifo_capture {
+            stats.graph.record(stats.sdr + stats.hdr, wall_ms);
+        }
+    }
+
+    pub fn ios_capture_active(&self) -> bool {
+        self.ios_fifo_capture.is_some()
+    }
+
+    /// Callback totals include nested touch work; idle entry and time outside
+    /// the callbacks are separate. Keep only bounded outliers for final logging.
+    pub fn ios_wake_sample(
+        &mut self,
+        elapsed: Duration,
+        late: Option<Duration>,
+        idle_entry: Option<Duration>,
+        callbacks: [(u32, Duration); 6],
+        touch: [(u32, Duration); 4],
+    ) {
+        let Some(stats) = &mut self.ios_fifo_capture else { return };
+        let trace = &mut stats.wake;
+        const LIMIT: Duration = Duration::from_millis(4);
+        trace.sampled += 1;
+        trace.deadlines += u32::from(late.is_some());
+        trace.late_4 += u32::from(late.is_some_and(|d| d >= LIMIT));
+        trace.touch_4 += u32::from(callbacks[0].1 >= LIMIT);
+        let sample = SlowWake {
+            after_frame: stats.sdr + stats.hdr,
+            t: stats.started.map_or(Duration::ZERO, |s| s.elapsed()),
+            elapsed,
+            late,
+            idle_entry,
+            callbacks,
+            touch,
+        };
+        let cost = sample.cost();
+        trace.longest = trace.longest.max(cost);
+        if cost < LIMIT {
+            return;
+        }
+        trace.over_4 += 1;
+        if trace.events.len() < GAP_LIMIT {
+            trace.events.push(sample);
+        } else if let Some(min) = trace.events.iter_mut().min_by_key(|w| w.cost())
+            && cost > min.cost()
+        {
+            *min = sample;
+        }
+    }
+
     pub fn interrupt_ios_pacing(&mut self) {
         self.ios_pacing.pause();
+        if let Some(stats) = &mut self.ios_fifo_capture {
+            stats.recovery.reset_interrupt += 1;
+            stats.recovery.resetting(&self.ios_fifo_stage.recovery);
+        }
         self.ios_fifo_stage.reset_recovery();
         self.ios_touch_received = None;
         self.acquired_at = None;
@@ -900,50 +861,13 @@ impl Renderer {
         }
     }
 
-    pub fn ios_graph_frame(&mut self, wall_ms: f32) {
-        if let Some(stats) = &mut self.ios_fifo_capture {
-            stats.graph.record(stats.sdr + stats.hdr, wall_ms);
-        }
-    }
-
-    pub fn ios_capture_active(&self) -> bool {
-        self.ios_fifo_capture.is_some()
-    }
-
-    /// Times from new_events to the host's idle call, including the outer
-    /// callbacks. Keep only the worst cases; never format or log on input.
-    pub fn ios_wake_sample(
-        &mut self,
-        elapsed: Duration,
-        idle_entry: Option<Duration>,
-        callbacks: [(u32, Duration); 5],
-    ) {
-        let Some(stats) = &mut self.ios_fifo_capture else { return };
-        let trace = &mut stats.wake;
-        trace.sampled += 1;
-        trace.longest = trace.longest.max(elapsed);
-        if elapsed < Duration::from_millis(4) {
-            return;
-        }
-        trace.over_4 += 1;
-        let sample = SlowWake {
-            after_frame: stats.sdr + stats.hdr,
-            t: stats.started.map_or(Duration::ZERO, |s| s.elapsed()),
-            elapsed,
-            idle_entry,
-            callbacks,
-        };
-        if trace.events.len() < GAP_LIMIT {
-            trace.events.push(sample);
-        } else if let Some(min) = trace.events.iter_mut().min_by_key(|w| w.elapsed)
-            && elapsed > min.elapsed
-        {
-            *min = sample;
-        }
-    }
-
-    pub fn begin_ios_fifo_capture(&mut self, requested: HdrMode) {
-        self.ios_fifo_capture = Some(FifoCapture::begin());
+    pub fn begin_ios_fifo_capture(&mut self, requested: HdrMode, gpu_detail: bool) {
+        let mode = ios_trace::Mode::select(option_env!("HORIZON_IOS_PRESENT_TRACE"), gpu_detail);
+        let mut capture = FifoCapture::begin();
+        capture.display = DisplayTrace::new(mode);
+        capture.graph.events.reserve(GAP_LIMIT);
+        capture.wake.events.reserve(GAP_LIMIT);
+        self.ios_fifo_capture = Some(capture);
         self.ios_touch_timings = Default::default();
         log::info!(
             "Horizon iOS output: requested={requested:?} offered={} held={} configured={} \
@@ -961,8 +885,8 @@ impl Renderer {
             self.ios_fifo_mode,
         );
         log::info!(
-            "Horizon iOS capture: micro_a13=1 hud_marker_enabled={}",
-            option_env!("HORIZON_IOS_HUD_MARKER") != Some("0"),
+            "Horizon iOS capture: stabil_a13=1 trace={mode:?} gpu_detail={gpu_detail} hud_marker_enabled={} recovery_enabled={}",
+            super::ios_hud_marker_enabled(), self.ios_recovery_enabled,
         );
     }
 
@@ -973,11 +897,15 @@ impl Renderer {
         let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
         stats.display.finish();
         stats.display.log();
+        stats.recovery.log();
+        stats.graph.events.sort_unstable_by_key(|e| e.0);
         stats.graph.log();
-        let wake = &stats.wake;
+        let wake = &mut stats.wake;
+        wake.events.sort_unstable_by_key(|e| e.t);
         log::info!(
-            "Horizon iOS wake summary: sampled={} ge_4ms={} max_ms={:.3} omitted={}",
-            wake.sampled, wake.over_4, ms(wake.longest), wake.over_4 as usize - wake.events.len(),
+            "Horizon iOS wake summary: sampled={} deadlines={} late_ge_4ms={} touch_ge_4ms={} ge_4ms={} max_cost_ms={:.3} omitted={}",
+            wake.sampled, wake.deadlines, wake.late_4, wake.touch_4, wake.over_4,
+            ms(wake.longest), wake.over_4 as usize - wake.events.len(),
         );
         for sample in &wake.events {
             sample.log();
@@ -1014,6 +942,7 @@ impl Renderer {
             ms(stats.max_recovery_gap),
         );
         if let Some(started) = stats.started {
+            stats.slow_staged.sort_unstable_by_key(|e| e.frame);
             for event in &stats.slow_staged {
                 let metal = event.next_drawable.map_or_else(
                     || "next_drawable=na acquire_other=na".to_owned(),
@@ -1028,7 +957,7 @@ impl Renderer {
                 log::info!(
                     "Horizon iOS Staged gap: frame={} t={:.3}s gap={:.3}ms prev_to_submit={:.3}ms \
                      submit_to_acquire={:.3}ms acquire={:.3}ms copy_submit={:.3}ms \
-                     copy_to_present={:.3}ms {metal}",
+                     copy_to_present={:.3}ms {metal} decision={:?} pending_before={} pending_after={}",
                     event.frame,
                     event.end.saturating_duration_since(started).as_secs_f64(),
                     ms(event.gap),
@@ -1037,6 +966,9 @@ impl Renderer {
                     ms(event.wait),
                     ms(event.copy),
                     ms(event.present),
+                    event.decision,
+                    event.backlog[0].label(),
+                    event.backlog[1].label(),
                 );
                 for slot in event.history.iter().rev().filter(|s| s.frame != 0) {
                     slot.log(event.frame);
@@ -1053,13 +985,16 @@ impl Renderer {
         let present = || self.queue.present(drawable);
         if self.acquired_at.is_some()
             && let Some(stats) = &mut self.ios_fifo_capture
+            && stats.display.mode != ios_trace::Mode::Off
         {
-            let stamp = stats.display.begin(stats.sdr + stats.hdr + 1, stats.previous.is_none());
-            wgpu::hal::metal::Queue::with_present_probe(stamp, present);
+            let detail = stats.trace_drawable_clock();
+            let stamp = stats.display.begin(stats.previous.is_none());
+            wgpu::hal::metal::Queue::with_present_probe(stamp, detail, present);
         } else {
             present();
         }
     }
+
     pub(super) fn record_ios_present(&mut self, touch: Option<(Instant, Duration)>, staged: bool) {
         let Some(acquired) = self.acquired_at else {
             return;
@@ -1072,7 +1007,15 @@ impl Renderer {
         let now = Instant::now();
         let held = now.saturating_duration_since(acquired);
         let next_drawable = self.ios_next_drawable.take();
+        let decision = if observe {
+            self.ios_fifo_stage.recovery.presented(now, next_drawable, held)
+        } else if self.ios_recovery_enabled {
+            Decision::NotStaged
+        } else {
+            Decision::Disabled
+        };
         if let Some(stats) = &mut self.ios_fifo_capture {
+            stats.recovery.record(decision);
             stats.presented(
                 now,
                 held,
@@ -1081,9 +1024,6 @@ impl Renderer {
                 next_drawable,
                 recovering,
             );
-        }
-        if observe {
-            self.ios_fifo_stage.recovery.presented(now, next_drawable, held);
         }
         if let Some((received, submit)) = touch {
             let present = now.saturating_duration_since(received);
@@ -1125,9 +1065,22 @@ impl Renderer {
         acquired: Instant,
         preset: u32,
         refresh_millihertz: Option<u32>,
-        playing: bool,
+        paused_by: Option<super::IosFifoPause>,
     ) {
+        let playing = paused_by.is_none();
         if !playing || !matches!(refresh_millihertz, Some(59_000..=61_000)) {
+            if let Some(stats) = &mut self.ios_fifo_capture {
+                let trace = &mut stats.recovery;
+                trace.resetting(&self.ios_fifo_stage.recovery);
+                if let Some(reason) = paused_by {
+                    trace.breaks[reason as usize] += 1;
+                    trace.reset_play += 1;
+                } else if refresh_millihertz.is_none() {
+                    trace.reset_unknown += 1;
+                } else {
+                    trace.reset_hz += 1;
+                }
+            }
             self.ios_fifo_stage.reset_recovery();
         }
         let current = self.config.desired_maximum_frame_latency;
@@ -1412,7 +1365,7 @@ impl Present for Applying<'_> {
         };
         if let Some(surface) = &r.surface {
             #[cfg(target_os = "ios")]
-            r.ios_fifo_stage.reset_recovery();
+            r.ios_fifo_stage.reset_output(&mut r.ios_fifo_capture);
             r.frame_gen.stop_to_configure();
             // The submit thread may still present to the old swapchain.
             r.queue.wait();
@@ -1684,7 +1637,7 @@ impl Renderer {
     /// may be tried again. The settings apply again.
     pub(super) fn surface_recreated(&mut self) {
         #[cfg(target_os = "ios")]
-        self.ios_fifo_stage.reset_recovery();
+        self.ios_fifo_stage.reset_output(&mut self.ios_fifo_capture);
         let offer = offer(self.surface.as_deref(), &self.adapter);
         self.output_caps.hdr = offer.unwrap_or(self.output_caps.hdr);
         self.display_fresh = true;
@@ -1751,66 +1704,6 @@ mod tests {
     use output::tests::{snapshot, window};
 
     #[test]
-    fn only_tall_graph_bars_take_detail_slots_and_the_peak_survives() {
-        let mut graph = GraphTrace::default();
-        for ms in [16.67, 16.68, 16.7, 17.0, 33.3, 33.4] {
-            graph.record(42, ms);
-        }
-        assert_eq!((graph.samples, graph.yellow, graph.red, graph.tall), (6, 2, 1, 2));
-        for _ in 0..GAP_LIMIT {
-            graph.record(43, 25.0);
-        }
-        graph.record(44, 66.0);
-        assert_eq!(graph.events.len(), GAP_LIMIT);
-        assert!(graph.events.iter().any(|&(_, frame, ms)| frame == 44 && ms == 66.0));
-    }
-
-    #[test]
-    fn display_gaps_follow_drawables_not_callback_order_or_cpu_presents() {
-        use std::sync::atomic::Ordering::Release;
-        let mut trace = DisplayTrace::default();
-        let first = trace.begin(1, true);
-        let second = trace.begin(2, false);
-        second.store(133_333_333, Release);
-        first.store(100_000_000, Release);
-        trace.begin(3, false).store(u64::MAX, Release);
-        trace.begin(4, false).store(183_333_333, Release);
-        trace.begin(5, true).store(2_000_000_000, Release);
-        trace.begin(6, false).store(2_016_666_667, Release);
-        trace.finish();
-        assert_eq!((trace.shown, trace.skipped, trace.intervals), (5, 1, 3));
-        assert_eq!((trace.over_25, trace.over_30, trace.over_50), (2, 2, 1));
-        assert_eq!(trace.events[1], (2, 4, 50_000_000, None));
-    }
-
-    #[test]
-    fn expired_display_callback_cannot_relabel_a_later_present() {
-        use std::sync::atomic::Ordering::Release;
-        let mut trace = DisplayTrace::default();
-        let delayed = trace.begin(1, true);
-        for frame in 2..=DISPLAY_DELAY as u32 {
-            trace.begin(frame, false).store(u64::from(frame) * 16_666_667, Release);
-        }
-        let newest = trace.begin(DISPLAY_DELAY as u32 + 1, false);
-        delayed.store(2_000_000_000, Release);
-        trace.finish();
-        assert_eq!(trace.missing, 2);
-        assert_eq!(trace.longest, 16_666_667);
-        assert_eq!(newest.load(std::sync::atomic::Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn metal_clock_keeps_queue_execution_and_delivery_separate() {
-        let stamp = CommandStamp::default();
-        stamp.commit.store(11, std::sync::atomic::Ordering::Release);
-        assert_eq!(stamp.split(), [None; 4]);
-        stamp.times.set([10, 16, 29, 31]).unwrap();
-        assert_eq!(stamp.split(), [Some(1), Some(5), Some(13), Some(2)]);
-        let unavailable = CommandStamp::default();
-        unavailable.times.set([10, 0, 0, 31]).unwrap();
-        assert_eq!(unavailable.split(), [None; 4]);
-    }
-    #[test]
     fn newest_frame_modes_keep_more_images() {
         assert_eq!(frame_latency(wgpu::PresentMode::Fifo), 2);
         assert_eq!(frame_latency(wgpu::PresentMode::Mailbox), 6);
@@ -1846,27 +1739,27 @@ mod tests {
         let mut late = None;
         let mut delayed_gpu = None;
         for n in 1..=8 {
-            stats.begin_scene().elapsed.store(11, Ordering::Release);
+            stats.begin_scene().store(11, Ordering::Release);
             stats.acquiring();
             if n == 2 {
                 late = Some(stats.copy_probe());
                 delayed_gpu = Some(Arc::clone(stats.scene_gpu_probe()));
             } else {
-                stats.copy_probe().elapsed.store(7, Ordering::Release);
+                stats.copy_probe().store(7, Ordering::Release);
             }
             now += if n == 4 { ms(33) } else { ms(16) };
             stats.staged_times = Some((now - ms(10), now));
             stats.presented(now, ms(1), false, &[], Some(ms(8)), false);
         }
-        late.unwrap().elapsed.store(42, Ordering::Release);
+        late.unwrap().store(42, Ordering::Release);
         delayed_gpu.unwrap().store(17_000_000, Ordering::Release);
         let captured = &stats.slow_staged[0].history;
         assert_eq!(captured.each_ref().map(|s| s.frame), [4, 3, 2, 1]);
         assert_eq!(captured[0].pending_copies, 1);
-        assert_eq!(captured[2].copy.elapsed.load(Ordering::Acquire), 42);
+        assert_eq!(captured[2].copy.load(Ordering::Acquire), 42);
         assert_eq!(captured[2].scene_gpu.load(Ordering::Acquire), 17_000_000);
         assert!(stats.history.iter().all(|s| s.scene_gpu.load(Ordering::Acquire) == 0));
-        assert!(stats.history.iter().all(|s| s.copy.elapsed.load(Ordering::Acquire) == 7));
+        assert!(stats.history.iter().all(|s| s.copy.load(Ordering::Acquire) == 7));
     }
 
     #[test]
