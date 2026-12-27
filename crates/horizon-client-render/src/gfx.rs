@@ -2140,7 +2140,6 @@ pub struct Renderer {
     multi_draw_limit: u32,
     /// Per-frame scratch, kept to avoid allocating every frame.
     visible: Vec<resident::Visible>,
-    lod_sort_scratch: Vec<lod::Visible>,
     visible_lods: Vec<lod::Visible>,
     /// The sections a shader pack's shadow camera sees (`external::ShadowView`).
     shadow_visible: Vec<resident::Visible>,
@@ -5442,7 +5441,6 @@ impl Renderer {
             multi_draw_limit,
             visible: Vec::new(),
             visible_lods: Vec::new(),
-            lod_sort_scratch: Vec::new(),
             shadow_visible: Vec::new(),
             translucent_draws: Vec::new(),
             origins: Vec::new(),
@@ -9567,11 +9565,7 @@ impl Renderer {
                 f32::from(u8::from(hdr_gain)),
             ],
             hdr_settings,
-            view_origin: if self.lods.is_empty() {
-                [0.0; 4]
-            } else {
-                [0.0, 0.0, 0.0, lod::overlap_radius(frame.detail_distance)]
-            },
+            view_origin: [0.0; 4],
             world_view: [0.0; 4],
         };
         self.uploads
@@ -9843,8 +9837,7 @@ impl Renderer {
                     .iter()
                     .filter_map(|(&key, tile)| tile.visible(key, camera, &view, now)),
             );
-            crate::lod::trace::listed(visible_lods.iter().map(|v| v.key));
-            lod::sort_visible(&mut visible_lods, &mut self.lod_sort_scratch);
+            visible_lods.sort_unstable_by_key(|v| (v.distance, v.key));
         }
         let mut shadow_visible = std::mem::take(&mut self.shadow_visible);
         shadow_visible.clear();
@@ -10395,16 +10388,31 @@ impl Renderer {
                 ));
             }
         }
-        let (sections, tiles) = self.translucent_draws.split_at(section_translucent);
-        lod::emit_water(
-            sections,
-            tiles,
-            |&(_, instance, ..)| visible_lods[instance - visible.len()].old,
-            |&(_, _, draw, pages)| {
-                self.draws.push(draw);
-                self.draw_pages.push(pages);
-            },
-        );
+        // Near water and distant water share one back-to-front draw order.
+        if self.translucent_draws.len() > section_translucent {
+            // Distant water goes after the near chunks', and replaced tiles' after all: each is a
+            // hair behind the one before, so depth leaves it only where that one has none. Back to
+            // front together, a far tile's water under a near chunk's (one fading in, or brought
+            // into view by a longer render distance) blended twice and looked opaque. The cost: far
+            // water just behind near water shows no surface of its own there.
+            let tier = |instance: usize| match instance.checked_sub(visible.len()) {
+                None => 0,
+                Some(tile) if visible_lods[tile].old => 2,
+                Some(_) => 1,
+            };
+            self.translucent_draws
+                .sort_unstable_by_key(|&(distance, instance, ..)| {
+                    (
+                        tier(instance),
+                        std::cmp::Reverse(distance),
+                        std::cmp::Reverse(instance),
+                    )
+                });
+        }
+        for &(_, _, draw, pages) in &self.translucent_draws {
+            self.draws.push(draw);
+            self.draw_pages.push(pages);
+        }
         self.translucency_cursor += budget;
         let translucent_draws = self.draws.len() as u32 - solid_draws;
         let section_draws = self.draws.len();
@@ -14030,8 +14038,19 @@ impl Renderer {
             }
             None => (target_texture, view_target, self.output.frame.format),
         };
-        let (readback, tone_mapped) =
-            self.draw_overlay(&mut encoder, frame, &view_target, &target_texture, &overlay);
+        // On Staged SDR, the final HUD pass can stamp the scene itself.
+        // Keep the standalone marker if any culling readback may follow it.
+        let hud_is_last = option_env!("HORIZON_IOS_HUD_MARKER") != Some("0")
+            && staged.as_ref() == Some(&target_texture)
+            && world.as_ref().is_some_and(|w| !w.culling && w.gpu_stats.is_none());
+        let (readback, tone_mapped, hud_stamped) = self.draw_overlay(
+            &mut encoder,
+            frame,
+            &view_target,
+            &target_texture,
+            &overlay,
+            hud_is_last,
+        );
         let (target_texture, view_target) = if tone_mapped {
             let target = self
                 .hdr
@@ -14118,7 +14137,9 @@ impl Renderer {
             }
             (None, _) => {}
         }
-        if let Some(timer) = self.gpu_timer.as_mut().filter(|timer| timer.recording()) {
+        if !hud_stamped
+            && let Some(timer) = self.gpu_timer.as_mut().filter(|timer| timer.recording())
+        {
             if let Some(target) = shown {
                 let view = target.create_view(&Default::default());
                 timer.end(&self.device, &mut encoder, (&view, self.config.format));
@@ -14275,7 +14296,11 @@ impl Renderer {
             if staged.is_some()
                 && let Some(stats) = &mut self.ios_fifo_capture
             {
-                return wgpu::hal::metal::Queue::with_completion_probe(stats.begin_scene(), submit);
+                let scene = stats.begin_scene();
+                if let Some(timer) = &mut self.gpu_timer {
+                    timer.track_scene(stats.scene_gpu_probe());
+                }
+                return wgpu::hal::metal::Queue::with_completion_probe(scene, submit);
             }
             submit()
         });
@@ -14398,6 +14423,7 @@ impl Renderer {
                 Ok(Some((drawable, suboptimal))) => {
                     if let (Some(stats), Some(submitted)) = (&mut self.ios_fifo_capture, staged_submit) {
                         stats.staged_times = Some((submitted, Instant::now()));
+                        stats.hud_markers += u32::from(hud_stamped);
                     }
                     (Some(drawable), suboptimal)
                 }
@@ -14461,7 +14487,8 @@ impl Renderer {
 impl Renderer {
     /// What draws over the world, on the real frame and frame generation's made one:
     /// the hand, entity outlines, post effects, screen effects, the debug crosshair and
-    /// the HUD. Returns the world icon's readback, taken on the real frame.
+    /// the HUD. Returns the world icon readback, tone mapping and whether
+    /// the HUD already recorded the frame's end timestamp.
     fn draw_overlay(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -14469,7 +14496,8 @@ impl Renderer {
         view_target: &wgpu::TextureView,
         target_texture: &wgpu::Texture,
         overlay: &Overlay,
-    ) -> (Option<(ScreenshotRequest, wgpu::Buffer)>, bool) {
+        hud_is_last: bool,
+    ) -> (Option<(ScreenshotRequest, wgpu::Buffer)>, bool, bool) {
         // Horizon's own pass timings (#5887) time the real frame's overlay only: a made frame's
         // would count the same passes twice.
         let mut timing = if overlay.real {
@@ -14772,7 +14800,12 @@ impl Renderer {
         {
             blur.release();
         }
-        self.hud.draw_range(
+        let marker = if hud_is_last {
+            self.gpu_timer.as_ref().and_then(|t| t.hud_marker(self.output.frame.overlay_format))
+        } else {
+            None
+        };
+        let hud_stamped = self.hud.draw_range_with_marker(
             encoder,
             hud_target,
             coverage.as_ref(),
@@ -14781,11 +14814,12 @@ impl Renderer {
             [self.config.width, self.config.height],
             blur_at..frame.hud.vertices.len() as u32,
             timing.as_mut(),
+            marker,
         );
         if overlay.real {
             self.own_timing = timing;
         }
-        (readback, tone_mapped.is_some())
+        (readback, tone_mapped.is_some(), hud_stamped)
     }
 }
 /// Window frames are drawn only once their depth is made (`remake_depth`).
