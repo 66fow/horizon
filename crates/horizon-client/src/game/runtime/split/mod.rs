@@ -619,6 +619,12 @@ pub(crate) fn register() {
 }
 
 impl ApplicationHandler for Split<'_> {
+    #[cfg(target_os = "ios")]
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
+        // The host owns UIKit's redraw interval even when no guests have joined.
+        self.host.new_events(event_loop, cause);
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.host.resumed(event_loop);
         #[cfg(target_os = "ios")]
