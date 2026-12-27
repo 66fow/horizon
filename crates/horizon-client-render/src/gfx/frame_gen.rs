@@ -596,8 +596,8 @@ impl super::Renderer {
             .generate(device, queue, encoder, made_onto.0, camera, peak);
         // With HDR output, a reset's world too under the debug view, which shows `generated`.
         if made || peak.is_some() && generated_only() {
-            let (_, tone_mapped) =
-                self.draw_overlay(encoder, frame, made_onto.0, made_onto.1, overlay);
+            let (_, tone_mapped, _) =
+                self.draw_overlay(encoder, frame, made_onto.0, made_onto.1, overlay, false);
             if let Some(hdr) = &mut self.hdr {
                 hdr.present_staged(&mut self.uploads, encoder, generated, None);
                 if tone_mapped {
