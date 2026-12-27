@@ -36,6 +36,8 @@ const FAILED: u8 = 5;
 struct Slot {
     buffer: wgpu::Buffer,
     state: Arc<AtomicU8>,
+    #[cfg(any(target_os = "ios", test))]
+    scene_ns: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 pub struct GpuTimer {
@@ -105,6 +107,8 @@ impl GpuTimer {
                     mapped_at_creation: false,
                 }),
                 state: Arc::new(AtomicU8::new(FREE)),
+                #[cfg(any(target_os = "ios", test))]
+                scene_ns: None,
             })
             .collect();
         Some(Self {
@@ -179,6 +183,34 @@ impl GpuTimer {
     }
     pub fn recording(&self) -> bool {
         self.current.is_some()
+    }
+
+    /// Associate only this submission with its eventual readback. Other slots
+    /// resolved in this encoder belong to earlier frames.
+    #[cfg(any(target_os = "ios", test))]
+    pub(super) fn track_scene(&mut self, stamp: &Arc<std::sync::atomic::AtomicU64>) {
+        if let Some(slot) = self.current {
+            self.slots[slot].scene_ns = Some(Arc::clone(stamp));
+        }
+    }
+
+    /// Reuse a warmed Metal marker in the last compatible HUD pass. The
+    /// standalone path creates the pipeline on first use and format changes.
+    pub(super) fn hud_marker(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> Option<(wgpu::RenderPassTimestampWrites<'_>, &wgpu::RenderPipeline)> {
+        let slot = self.current?;
+        let (built_for, pipeline) = self.markers.as_ref()?.end.as_ref()?;
+        if *built_for != format {
+            return None;
+        }
+        let writes = wgpu::RenderPassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(2 * slot as u32 + 1),
+        };
+        Some((writes, pipeline))
     }
 
     /// After the frame's last pass into `target` (the frame's own, of `format`).
@@ -261,10 +293,12 @@ impl GpuTimer {
             return;
         }
         for i in 0..SLOTS {
-            let slot = &self.slots[(self.next + i) % SLOTS];
+            let slot = &mut self.slots[(self.next + i) % SLOTS];
             if slot.state.load(Ordering::Acquire) != MAPPED {
                 continue;
             }
+            #[cfg(any(target_os = "ios", test))]
+            let scene_ns = slot.scene_ns.take();
             {
                 let Ok(data) = slot.buffer.slice(..).get_mapped_range() else {
                     // Device loss can destroy a buffer after its mapping succeeded.
@@ -276,7 +310,12 @@ impl GpuTimer {
                 let stamps: [u64; 2] = bytemuck::pod_read_unaligned(&data[..16]);
                 // A start marker that ran late (rare on Metal) leaves the frame untimed.
                 if let Some(ticks) = stamps[1].checked_sub(stamps[0]) {
-                    out.push((ticks as f64 * f64::from(self.period_ns) / 1e6) as f32);
+                    let ns = ticks as f64 * f64::from(self.period_ns);
+                    out.push((ns / 1e6) as f32);
+                    #[cfg(any(target_os = "ios", test))]
+                    if let Some(stamp) = scene_ns {
+                        stamp.store(ns as u64, Ordering::Release);
+                    }
                 }
             }
             slot.buffer.unmap();
@@ -364,6 +403,150 @@ mod tests {
             vec![(10.0 * f64::from(timer.period_ns) / 1e6) as f32]
         );
         assert_eq!(timer.slots[0].state.load(Ordering::Acquire), FREE);
+    }
+
+    #[test]
+    fn hud_frame_marker_preserves_colour_and_needs_a_final_pass() {
+        use crate::hud::{HudBatch, HudRenderer};
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue, mut timer)) = mapped_timer() else {
+            eprintln!("Skipping HUD marker test: no timestamp-capable adapter");
+            return;
+        };
+        timer.collect(&device, &mut Vec::new());
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let texture = |format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: 4, height: 2, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let atlas = texture(format, wgpu::TextureUsages::TEXTURE_BINDING);
+        let atlas_view = view(&atlas);
+        let depth = texture(
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let depth_view = view(&depth);
+        let mut hud = HudRenderer::new(
+            &device,
+            format,
+            &atlas_view,
+            &atlas_view,
+            &atlas_view,
+            &device.create_sampler(&Default::default()),
+            false,
+        )
+        .unwrap();
+        let mut batch = HudBatch::scratch([4, 2]);
+        batch.quad([[0.0, 0.0], [4.0, 0.0], [4.0, 2.0], [0.0, 2.0]], [[0.5; 2]; 4], u32::MAX);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(MARKER.into()),
+        });
+        let pipeline = end_pipeline(&device, &module, format);
+        let mut uploads = crate::gfx::upload::Uploads::new(&device);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        hud.prepare(&device, &mut uploads, &mut encoder, &batch, [4, 2]);
+        uploads.finish(&encoder);
+        queue.submit([encoder.finish()]);
+        let draw = |with_stamp: bool| {
+            let frame = texture(
+                format,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+            let target = view(&frame);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut clear = crate::gfx::hud_coverage::attachment(&target);
+            clear.ops.load = wgpu::LoadOp::Clear(wgpu::Color::RED);
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(clear)],
+                ..Default::default()
+            });
+            let marker = || (wgpu::RenderPassTimestampWrites {
+                query_set: &timer.queries,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(1),
+            }, &pipeline);
+            assert!(!hud.draw_range_with_marker(
+                &mut encoder,
+                &target,
+                None,
+                &depth_view,
+                &batch,
+                [4, 2],
+                0..0,
+                None,
+                Some(marker()),
+            ));
+            let stamped = hud.draw_range_with_marker(
+                &mut encoder,
+                &target,
+                None,
+                &depth_view,
+                &batch,
+                [4, 2],
+                0..batch.vertices.len() as u32,
+                None,
+                with_stamp.then(marker),
+            );
+            assert_eq!(stamped, with_stamp);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 512,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                frame.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: None,
+                    },
+                },
+                frame.size(),
+            );
+            queue.submit([encoder.finish()]);
+            buffer.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let bytes = buffer.get_mapped_range(..).unwrap();
+            [&bytes[..16], &bytes[256..272]].concat()
+        };
+        let original = draw(false);
+        assert_eq!(draw(true), original);
+    }
+
+    #[test]
+    fn delayed_readback_only_updates_its_own_scene() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, _queue, mut timer)) = mapped_timer() else {
+            return;
+        };
+        let first = Arc::default();
+        let next = Arc::default();
+        let untimed = Arc::default();
+        timer.period_ns = 2.0;
+        timer.current = Some(0);
+        timer.track_scene(&first);
+        timer.current = None;
+        timer.track_scene(&untimed);
+        timer.current = Some(1);
+        timer.track_scene(&next);
+        // Only slot 0 is mapped: the fixture contains timestamps 10 and 20.
+        timer.collect(&device, &mut Vec::new());
+        assert_eq!(first.load(Ordering::Acquire), 20);
+        assert_eq!(untimed.load(Ordering::Acquire), 0);
+        assert_eq!(next.load(Ordering::Acquire), 0);
     }
 
     #[test]
