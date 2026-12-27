@@ -4335,10 +4335,29 @@ impl HudRenderer {
         batch: &HudBatch,
         size: [u32; 2],
         vertices: std::ops::Range<u32>,
-        mut timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
+        timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
     ) {
+        self.draw_range_with_marker(
+            encoder, target, coverage, depth, batch, size, vertices, timing, None,
+        );
+    }
+
+    /// Returns true only if the last pass encoded the frame's end timestamp.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_range_with_marker(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        coverage: Option<&wgpu::TextureView>,
+        depth: &wgpu::TextureView,
+        batch: &HudBatch,
+        size: [u32; 2],
+        vertices: std::ops::Range<u32>,
+        mut timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
+        mut marker: Option<(wgpu::RenderPassTimestampWrites<'_>, &wgpu::RenderPipeline)>,
+    ) -> bool {
         if vertices.is_empty() || size.contains(&0) {
-            return;
+            return false;
         }
         let mut attachments = [None, None];
         attachments[0] = Some(wgpu::RenderPassColorAttachment {
@@ -4367,9 +4386,22 @@ impl HudRenderer {
         while at < runs.len() {
             let (clip, pass_runs) = hud_pass_runs(&runs[at..]);
             let end = at + pass_runs;
+            let mut writes = timing.as_deref_mut().and_then(|t| t.writes("HUD"));
+            // Only a plain final pass has the marker's one colour target and
+            // no depth attachment. A pass timer always owns its timestamp pair.
+            let mut mark = None;
+            if end == runs.len()
+                && clip.is_none()
+                && coverage.is_none()
+                && writes.is_none()
+                && let Some((stamp, pipeline)) = marker.take()
+            {
+                writes = Some(stamp);
+                mark = Some(pipeline);
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("HUD"),
-                timestamp_writes: timing.as_deref_mut().and_then(|t| t.writes("HUD")),
+                timestamp_writes: writes,
                 color_attachments: &attachments[..attachment_count],
                 depth_stencil_attachment: clip.map(|_| wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
@@ -4522,8 +4554,17 @@ impl HudRenderer {
                     pass.draw(range.clone(), 0..1);
                 }
             }
+            if let Some(pipeline) = mark {
+                // Same masked draw as the standalone timer, even if the HUD
+                // culled every quad. Nothing draws after it in this pass.
+                pass.set_pipeline(pipeline);
+                pass.set_scissor_rect(0, 0, 1, 1);
+                pass.draw(0..3, 0..1);
+                return true;
+            }
             at = end;
         }
+        false
     }
 }
 
