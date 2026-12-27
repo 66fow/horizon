@@ -570,7 +570,7 @@ impl Game<'_> {
     }
     /// Painting can borrow the live stack, even when it carries a large component tree.
     /// Only computed outputs need an owned value for the duration of the draw.
-    fn slot_contents(&self, i: usize) -> std::borrow::Cow<'_, Option<ItemStack>> {
+    pub(in crate::game) fn slot_contents(&self, i: usize) -> std::borrow::Cow<'_, Option<ItemStack>> {
         use std::borrow::Cow::{Borrowed, Owned};
         match i {
             200 => Owned(self.craft_result()),
@@ -864,18 +864,25 @@ impl Game<'_> {
         stages.lap("inventory_browser");
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
         stages.lap("inventory_foreground");
+        let mut tip = spans::laps();
         if let Some(lines) = book_tip {
             self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
         }
+        tip.lap("inventory_tip_book");
         self.draw_carried(batch);
+        tip.lap("inventory_tip_carried");
         self.draw_slot_tooltip(batch);
+        tip.lap("inventory_tip_slot");
         self.draw_native_screen_tooltip(batch);
+        tip.lap("inventory_tip_native");
         if let Some(lines) = effect_tip {
             self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
         }
+        tip.lap("inventory_tip_effect");
         if let Some(tooltip) = browser_tip {
             self.draw_mod_browser_tooltip(batch, tooltip);
         }
+        tip.lap("inventory_tip_browser");
         stages.lap("inventory_tooltip");
     }
 }
