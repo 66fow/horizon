@@ -1786,6 +1786,15 @@ impl Game<'_> {
         keys: &HashSet<(i32, i32)>,
         remove: bool,
     ) -> Vec<((i32, i32), Vec<Tag>)> {
+        self.collect_entity_chunks(keys, remove, false)
+    }
+
+    fn collect_entity_chunks(
+        &mut self,
+        keys: &HashSet<(i32, i32)>,
+        remove: bool,
+        autosave: bool,
+    ) -> Vec<((i32, i32), Vec<Tag>)> {
         use horizon_client::join_seq::{JoinSeq, Joined};
         // Each root with its id and join number, ordered once all are in.
         let mut roots: HashMap<(i32, i32), Vec<(u32, JoinSeq, Tag)>> = HashMap::new();
@@ -2014,7 +2023,24 @@ impl Game<'_> {
                 out.entry(*key).or_default().extend(list);
             }
         }
+        // Check after all entity writers have run. With no excluded IDs, slots or
+        // mounts (including off-level mobs), every saveable type is a root and
+        // there are no passengers to attach. Avoid two UUID scans per entity.
+        let independent = autosave
+            && !remove
+            && self.persist.unsaved.is_empty()
+            && self.persist.passenger_slots.is_empty()
+            && self.mob_objects().all(|mob| mob.extra.mount.is_none());
         for tags in out.values_mut() {
+            // A retained Passengers tag can require normalization even without
+            // live riders. Keep the full path for that entire chunk.
+            if independent && tags.iter().all(|tag| tag.get("Passengers").is_none()) {
+                tags.retain(|tag| {
+                    entity_nbt::kind(tag)
+                        .is_none_or(|kind| super::spawner::entity_type_saves(&kind))
+                });
+                continue;
+            }
             // A rider is saved inside its vehicle, not as a root of the chunk.
             tags.retain(|tag| self.saved_entity_is_root(tag));
             for tag in tags {
@@ -2058,7 +2084,7 @@ impl Game<'_> {
         self.spawn_loaded_entities();
         let keys: HashSet<(i32, i32)> = self.world.chunks.keys().copied().collect();
         phases.lap("autosave_entity_prepare");
-        let chunks = self.entity_chunks(&keys, false);
+        let chunks = self.collect_entity_chunks(&keys, false, cfg!(target_os = "ios") && !wait);
         phases.lap("autosave_entity_snapshot");
         self.prune_entity_memory();
         phases.lap("autosave_entity_prune");
@@ -4009,6 +4035,45 @@ mod invalid_passenger_tests {
             let time = game.world.game_time;
             test(game);
             assert_eq!(game.world.game_time, time);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn resident_autosave_preserves_roots_exclusions_and_riders() {
+        with_game(|game| {
+            let keys = HashSet::from([(0, 0), (2, 0)]);
+            let id = summon(game, "independent", 701, "[]");
+            let bolt = Tag::String("minecraft:lightning_bolt".into());
+            game.persist.unknown.insert((2, 0), vec![Tag::compound([("id", bolt)])]);
+            let snapshot = |game: &mut Game<'_>| {
+                let mut chunks = game.collect_entity_chunks(&keys, false, true);
+                chunks.sort_by_key(|(key, _)| *key);
+                assert_eq!(chunks.len(), 2);
+                let (key, empty) = chunks.pop().unwrap();
+                assert_eq!(key, (2, 0));
+                assert!(empty.is_empty());
+                chunks.pop().unwrap().1
+            };
+            let saved = snapshot(game);
+            assert_eq!(saved.len(), 1);
+            assert_eq!(entity_nbt::uuid(&saved[0]), Some([161, 0, 0, 701]));
+            game.persist.unsaved.insert(id);
+            assert!(snapshot(game).is_empty());
+            let rider = pig("rider", 703, "");
+            summon(game, "mount", 702, &format!("[{rider}]"));
+            game.persist.unsaved.remove(&id);
+            let saved = snapshot(game);
+            assert_eq!(saved.len(), 2);
+            let mount = saved
+                .iter()
+                .find(|tag| entity_nbt::uuid(tag) == Some([161, 0, 0, 702]))
+                .unwrap();
+            let Some(Tag::List(riders)) = mount.get("Passengers") else {
+                panic!("missing passenger");
+            };
+            assert_eq!(riders.len(), 1);
+            assert_eq!(entity_nbt::uuid(&riders[0]), Some([161, 0, 0, 703]));
         });
     }
 
