@@ -607,7 +607,10 @@ impl<A: ?Sized> BigStack<'_, A> {
 
 impl<A: ApplicationHandler + ?Sized> ApplicationHandler for BigStack<'_, A> {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
-        self.run(|app| app.new_events(event_loop, cause));
+        // On iOS this runs on every wake, including turns without a redraw.
+        // Our handlers only mark a profiler lap here. Keep it on UIKit's stack;
+        // loading, input, idle and rendering still run inside the stack guard.
+        self.0.new_events(event_loop, cause);
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
