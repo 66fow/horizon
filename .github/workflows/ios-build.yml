@@ -1,5 +1,5 @@
 name: Build Horizon for iOS
-run-name: iOS ${{ inputs.profile }} / HUD marker ${{ inputs.hud_marker && 'on' || 'off' }}
+run-name: iOS ${{ inputs.profile }} / Trace ${{ inputs.present_trace }} / HUD marker ${{ inputs.hud_marker && 'on' || 'off' }}
 
 # This fork builds only when Run workflow is selected in GitHub Actions.
 on:
@@ -14,9 +14,18 @@ on:
           - standard
           - jailbreak
       hud_marker:
-        description: Use the optimized HUD timestamp on eligible Staged frames (disable for comparison)
+        description: Attach the GPU timestamp to the last HUD pass (does not hide FPS + Graph)
         type: boolean
-        default: true
+        default: false
+      present_trace:
+        description: Metal diagnostics during capture (auto = GPU Detail only; display = timestamps only)
+        type: choice
+        default: auto
+        options:
+          - auto
+          - 'off'
+          - display
+          - detail
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -60,6 +69,15 @@ jobs:
         with:
           toolchain: ${{ steps.versions.outputs.rust }}
           targets: aarch64-apple-ios
+      - name: Check isolated iOS timing logic on the host
+        run: |
+          set -euo pipefail
+          rustc --edition=2024 --test --crate-name ios_timing -o "$RUNNER_TEMP/ios-timing" - <<'RS'
+          #[allow(dead_code)]
+          #[path = "crates/horizon-client-render/src/gfx/output_apply/ios_trace.rs"]
+          mod ios_trace;
+          RS
+          "$RUNNER_TEMP/ios-timing"
       - name: Identify the compiler and SDK for cache reuse
         id: build-env
         run: |
@@ -126,6 +144,7 @@ jobs:
           retention-days: 7
       - name: Build Horizon iOS
         env:
+          HORIZON_IOS_PRESENT_TRACE: ${{ inputs.present_trace }}
           HORIZON_IOS_HUD_MARKER: ${{ inputs.hud_marker && '1' || '0' }}
         run: |
           set -euo pipefail
@@ -143,7 +162,7 @@ jobs:
       - name: Upload selected IPA
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Horizon-${{ inputs.profile }}-hud-${{ inputs.hud_marker && 'on' || 'off' }}
+          name: Horizon-${{ inputs.profile }}-trace-${{ inputs.present_trace }}-hud-${{ inputs.hud_marker && 'on' || 'off' }}
           path: dist/*.ipa
           if-no-files-found: error
           retention-days: 3
