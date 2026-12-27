@@ -358,8 +358,8 @@ impl StagedRecovery {
     }
 }
 
-// Ordinary GPU timer batches have no FIFO frame IDs. Keep the matching
-// callbacks for this present and the last three successful Staged frames.
+// Match delayed GPU timestamps and Metal callbacks to this present and
+// the last three successful Staged frames, independent of readback order.
 #[cfg(any(target_os = "ios", test))]
 #[derive(Clone, Debug, Default)]
 struct MetalFrame {
@@ -367,6 +367,7 @@ struct MetalFrame {
     gap: Option<Duration>,
     drawable: Option<Duration>,
     scene: Arc<std::sync::atomic::AtomicU64>,
+    scene_gpu: Arc<std::sync::atomic::AtomicU64>,
     copy: Arc<std::sync::atomic::AtomicU64>,
     pending_copies: u8,
     scene_at_acquire: bool,
@@ -380,7 +381,7 @@ impl MetalFrame {
         self.drawable = None;
         self.pending_copies = 0;
         self.scene_at_acquire = false;
-        for stamp in [&mut self.scene, &mut self.copy] {
+        for stamp in [&mut self.scene, &mut self.copy, &mut self.scene_gpu] {
             // Never reuse a stamp retained by a snapshot or a late callback.
             if let Some(value) = Arc::get_mut(stamp) {
                 *value.get_mut() = 0;
@@ -402,7 +403,8 @@ impl MetalFrame {
         };
         log::info!(
             "Horizon iOS Metal history: gap_frame={} frame={} gap_ms={} drawable_ms={} \
-             scene_callback_ms={} copy_callback_ms={} prior_copies_pending={} scene_done_by_acquire_end={}",
+             scene_callback_ms={} copy_callback_ms={} prior_copies_pending={} \
+             scene_done_by_acquire_end={} scene_gpu_ms={}",
             gap_frame,
             self.frame,
             ms(self.gap),
@@ -411,6 +413,7 @@ impl MetalFrame {
             callback(&self.copy),
             self.pending_copies,
             self.scene_at_acquire,
+            callback(&self.scene_gpu),
         );
     }
 }
@@ -447,6 +450,8 @@ pub(super) struct FifoCapture {
     recovery_long_gaps: u32,
     max_recovery_gap: Duration,
     pub(super) staged: u32,
+    #[cfg(target_os = "ios")]
+    pub(super) hud_markers: u32,
     pub(super) staged_times: Option<(Instant, Instant)>,
     started: Option<Instant>,
     history: [MetalFrame; 4],
@@ -482,6 +487,10 @@ impl FifoCapture {
         }
         self.history[0].reset();
         Arc::clone(&self.history[0].scene)
+    }
+
+    pub(super) fn scene_gpu_probe(&self) -> &Arc<std::sync::atomic::AtomicU64> {
+        &self.history[0].scene_gpu
     }
 
     pub(super) fn acquiring(&mut self) {
@@ -646,7 +655,8 @@ impl Renderer {
         log::info!(
             "Horizon iOS FIFO: presented_sdr={} presented_hdr={} staged={} acquire_ge_28ms={} \
              acquire_max={:.2}ms acquire_to_present_max={:.2}ms intervals={} \
-             present_gap_ge_30ms={} present_gap_max={:.2}ms gpu_samples={} gpu_over_16ms67={}",
+             present_gap_ge_30ms={} present_gap_max={:.2}ms gpu_samples={} \
+             gpu_over_16ms67={} hud_markers={}",
             stats.sdr,
             stats.hdr,
             stats.staged,
@@ -658,6 +668,7 @@ impl Renderer {
             ms(stats.max_gap),
             stats.gpu_samples,
             stats.gpu_late,
+            stats.hud_markers,
         );
         log::info!(
             "Horizon iOS Metal: measured={} next_drawable_ge_28ms={} next_drawable_max={:.3}ms \
@@ -1432,11 +1443,13 @@ mod tests {
         let mut now = stats.started.unwrap();
         let ms = Duration::from_millis;
         let mut late = None;
+        let mut delayed_gpu = None;
         for n in 1..=8 {
             stats.begin_scene().store(11, Ordering::Release);
             stats.acquiring();
             if n == 2 {
                 late = Some(stats.copy_probe());
+                delayed_gpu = Some(Arc::clone(stats.scene_gpu_probe()));
             } else {
                 stats.copy_probe().store(7, Ordering::Release);
             }
@@ -1445,10 +1458,13 @@ mod tests {
             stats.presented(now, ms(1), false, &[], Some(ms(8)), false);
         }
         late.unwrap().store(42, Ordering::Release);
+        delayed_gpu.unwrap().store(17_000_000, Ordering::Release);
         let captured = &stats.slow_staged[0].history;
         assert_eq!(captured.each_ref().map(|s| s.frame), [4, 3, 2, 1]);
         assert_eq!(captured[0].pending_copies, 1);
         assert_eq!(captured[2].copy.load(Ordering::Acquire), 42);
+        assert_eq!(captured[2].scene_gpu.load(Ordering::Acquire), 17_000_000);
+        assert!(stats.history.iter().all(|s| s.scene_gpu.load(Ordering::Acquire) == 0));
         assert!(stats.history.iter().all(|s| s.copy.load(Ordering::Acquire) == 7));
     }
 
