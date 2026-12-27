@@ -1063,6 +1063,10 @@ impl Game<'_> {
         gpu_ms: Option<f32>,
         frame_spans: Vec<Span>,
     ) {
+        #[cfg(target_os = "ios")]
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.ios_graph_frame(wall_ms);
+        }
         // Spans exist only during a capture, which keeps the worst frames whatever the slow threshold is.
         let detail = (!frame_spans.is_empty()).then(|| TickDetail {
             cpu_ms: Some(cpu_ms),
