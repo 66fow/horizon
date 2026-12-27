@@ -93,7 +93,9 @@ impl Game<'_> {
         y: f32,
         after_name: Vec<(horizon_client::text::Text, u32)>,
     ) {
+        let mut tip = horizon_client::spans::laps();
         let mut lines = self.stack_tooltip_lines(stack, false, creative);
+        tip.lap("tip_lines");
         if lines.is_empty()
             && !horizon_client::item_tooltip::tooltip_display(stack).name_visible(creative)
         {
@@ -112,29 +114,38 @@ impl Game<'_> {
             })
             .into_iter()
             .collect();
-        let Some(elements) =
-            self.gather_tooltip_components(stack, lines, images, (batch.width, batch.height))
-        else {
+        tip.lap("tip_item_component");
+        let elements = self.gather_tooltip_components(
+            stack, lines, images, (batch.width, batch.height),
+        );
+        tip.lap("tip_gather");
+        let Some(elements) = elements else {
             return;
         };
         if elements.is_empty() {
             return;
         }
         let screen = (batch.width, batch.height);
-        let api_elements = elements
-            .iter()
-            .map(|e| match e {
-                Element::Text(t, c) => t.try_into_api().map(|t| TooltipElement::Text(t, *c)),
-                Element::Image(i) => Ok(TooltipElement::Image(i.clone())),
-            })
-            .collect::<Result<Vec<_>, _>>();
-        let Ok(api_elements) = api_elements else {
-            return;
+        let at = if mod_api::__private::listened(mod_api::HookId::RenderTooltipPre) {
+            let api_elements = elements
+                .iter()
+                .map(|e| match e {
+                    Element::Text(t, c) => t.try_into_api().map(|t| TooltipElement::Text(t, *c)),
+                    Element::Image(i) => Ok(TooltipElement::Image(i.clone())),
+                })
+                .collect::<Result<Vec<_>, _>>();
+            let Ok(api_elements) = api_elements else {
+                return;
+            };
+            let Some(at) = self.tooltip_pre_elements(batch, Some(stack), &api_elements, (x, y), screen)
+            else {
+                return;
+            };
+            at
+        } else {
+            (x, y)
         };
-        let Some(at) = self.tooltip_pre_elements(batch, Some(stack), &api_elements, (x, y), screen)
-        else {
-            return;
-        };
+        tip.lap("tip_pre");
         let sizes: Vec<_> = elements
             .iter()
             .map(|e| match e {
@@ -145,7 +156,9 @@ impl Game<'_> {
         let (size, offsets) = layout(&sizes, true);
         let (w, h) = (size[0].ceil(), size[1].ceil());
         let (x, y) = tooltip_position(at, screen, (w, h));
+        tip.lap("tip_layout");
         self.tooltip_box(batch, Some(stack), x, y, w, h);
+        tip.lap("tip_box");
         passes(
             &elements,
             &offsets,
@@ -161,6 +174,7 @@ impl Game<'_> {
                 _ => {}
             },
         );
+        tip.lap("tip_paint");
     }
 
     fn draw_tooltip_image(
@@ -218,23 +232,19 @@ impl Game<'_> {
         images: Vec<TooltipImage>,
         (width, height): (f32, f32),
     ) -> Option<Vec<Element>> {
-        let mut elements: Vec<TooltipElement> = lines
-            .into_iter()
-            .map(|(text, color)| {
-                text.try_into_api()
-                    .map(|text| TooltipElement::Text(text, color))
-            })
-            .collect::<Result<_, _>>()
-            .ok()?;
-        let index = usize::from(!elements.is_empty());
-        let bundle = horizon_client::item_tooltip::bundle_tooltip(
-            self.items(),
-            stack,
-            0.0,
-            0.0,
-            96.0,
-            self.bundle_description_lines(),
-        );
+        // Match Contents::from_stack. Wrapping the translated empty description
+        // on every hover used to run even for stone or a full bundle.
+        let items = self.items();
+        let bundle = if items.get(&stack.item).is_some_and(|item| item.bundle) {
+            let lines = if stack.data().is_none_or(|d| d.bundle_contents.is_empty()) {
+                self.bundle_description_lines()
+            } else {
+                0
+            };
+            horizon_client::item_tooltip::bundle_tooltip(items, stack, 0.0, 0.0, 96.0, lines)
+        } else {
+            None
+        };
         let bundle = bundle
             .map(|layout| {
                 stack.try_into_api().map(|stack| TooltipImage {
@@ -243,6 +253,27 @@ impl Game<'_> {
                 })
             })
             .transpose()
+            .ok()?;
+        let index = usize::from(!lines.is_empty());
+        if !mod_api::__private::listened(mod_api::HookId::RenderTooltipGatherComponents) {
+            // Keep engine text in the engine when no listener can modify the
+            // list. Preserve legacy styles, image validation and name ordering.
+            let mut result = Vec::with_capacity(lines.len() + images.len() + usize::from(bundle.is_some()));
+            let mut text = lines.into_iter().map(|(text, color)| Element::Text(text.resolve_legacy(), color));
+            result.extend(text.by_ref().take(index));
+            result.extend(bundle.into_iter().chain(images).filter_map(|image| {
+                tooltip_component_size(Some(image.size)).map(|_| Element::Image(image))
+            }));
+            result.extend(text);
+            return Some(result);
+        }
+        let mut elements: Vec<TooltipElement> = lines
+            .into_iter()
+            .map(|(text, color)| {
+                text.try_into_api()
+                    .map(|text| TooltipElement::Text(text, color))
+            })
+            .collect::<Result<_, _>>()
             .ok()?;
         elements.splice(
             index..index,
