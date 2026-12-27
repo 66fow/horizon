@@ -874,14 +874,25 @@ impl Game<'_> {
                 .and_then(horizon_client::window::monitor)
                 .and_then(|monitor| monitor.refresh_rate_millihertz());
             let refresh = refresh_millihertz.map_or(60.0, |rate| f64::from(rate) / 1000.0);
-            let playing = self.focused
-                && self.title.is_none()
-                && self.player.is_some()
-                && self.screen == Screen::Playing
-                && !self.ime_allowed
-                && limit >= 60
-                && (settled || renderer.config.desired_maximum_frame_latency == 1);
-            renderer.observe_ios_fifo(acquired, self.settings.max_fps, refresh_millihertz, playing);
+            use horizon_client::gfx::IosFifoPause;
+            let paused_by = if !self.focused {
+                Some(IosFifoPause::Focus)
+            } else if self.title.is_some() {
+                Some(IosFifoPause::Title)
+            } else if self.player.is_none() {
+                Some(IosFifoPause::Player)
+            } else if self.screen != Screen::Playing {
+                Some(IosFifoPause::Screen)
+            } else if self.ime_allowed {
+                Some(IosFifoPause::Ime)
+            } else if limit < 60 {
+                Some(IosFifoPause::Fps)
+            } else if !settled && renderer.config.desired_maximum_frame_latency != 1 {
+                Some(IosFifoPause::Unsettled)
+            } else {
+                None
+            };
+            renderer.observe_ios_fifo(acquired, self.settings.max_fps, refresh_millihertz, paused_by);
             if self
                 .limiter
                 .follow_display(limit, refresh, &mut self.frame_clock)
