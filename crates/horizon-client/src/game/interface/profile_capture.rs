@@ -598,7 +598,7 @@ impl Game<'_> {
         self.profile.capture_began = Some(t);
         #[cfg(target_os = "ios")]
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.begin_ios_fifo_capture(self.settings.horizon.hdr);
+            renderer.begin_ios_fifo_capture(self.settings.horizon.hdr, options.gpu == GpuSwitch::Detail);
             let graphics = &self.settings.horizon;
             log::info!(
                 "Horizon iOS resolution: selected={}% dynamic={}",
