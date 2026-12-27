@@ -2494,11 +2494,14 @@ impl Game<'_> {
             self.draw_stack_tooltip(batch, &ghost, self.cursor.0, self.cursor.1);
             return;
         }
-        let stack = self.slot_view(slot);
-        if self.carried.is_some() && !stack.as_ref().is_some_and(|s| self.tooltip_with_carried(s)) {
+        // Check carried-item visibility while the slot can still be borrowed.
+        let stack = self.slot_contents(slot);
+        if self.carried.is_some()
+            && !stack.as_ref().as_ref().is_some_and(|s| self.tooltip_with_carried(s))
+        {
             return;
         }
-        if let Some(stack) = stack {
+        if let Some(stack) = stack.into_owned() {
             self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
         } else if let Some(text) = self.crafter_tooltip(slot) {
             self.draw_tooltip_lines(
