@@ -327,7 +327,21 @@ impl Game<'_> {
         // matching release. Otherwise a tap that starts loading leaves the
         // menu pointer owned by a finger that is no longer on the screen.
         if let WindowEvent::Touch(touch) = event {
-            for translated in self.touch_event(touch) {
+            #[cfg(target_os = "ios")]
+            let events = touch_part(0, || self.touch_event(touch));
+            #[cfg(not(target_os = "ios"))]
+            let events = self.touch_event(touch);
+            for translated in events {
+                #[cfg(target_os = "ios")]
+                {
+                    let part = match &translated {
+                        WindowEvent::CursorMoved { .. } => 1,
+                        WindowEvent::MouseInput { .. } => 2,
+                        _ => 3,
+                    };
+                    touch_part(part, || self.handle_window_event(event_loop, id, translated, origin));
+                }
+                #[cfg(not(target_os = "ios"))]
                 self.handle_window_event(event_loop, id, translated, origin);
             }
             return;
@@ -466,18 +480,21 @@ impl Game<'_> {
             self.ios_redraw_retry = false;
         }
         #[cfg(target_os = "ios")]
+        if let Some(wake) = WAKE.take()
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            let now = Instant::now();
+            renderer.ios_wake_sample(
+                now.saturating_duration_since(wake.start),
+                wake.late,
+                wake.before_idle.map(|t| now.saturating_duration_since(t)),
+                wake.callbacks,
+                wake.touch,
+            );
+        }
+        #[cfg(target_os = "ios")]
         if let Some(mut wait) = self.redraw_finished.take() {
             if wait.woke {
-                if let Some(wake) = WAKE.take()
-                    && let Some(renderer) = self.renderer.as_mut()
-                {
-                    let now = Instant::now();
-                    renderer.ios_wake_sample(
-                        now.saturating_duration_since(wake.start),
-                        wake.before_idle.map(|t| now.saturating_duration_since(t)),
-                        wake.callbacks,
-                    );
-                }
                 wait.phase.lap("ios_wake_to_idle");
             }
             wait.total.lap("ios_redraw_to_idle");
@@ -642,30 +659,33 @@ impl Game<'_> {
     }
 }
 
-// Window callbacks can arrive before the redraw. Measure them at the outer
-// winit boundary, including stack growth, without borrowing the Game across
-// callback dispatch. A nested event belongs to its outer callback's time.
+// The outer winit callback owns its time; translated touch work is nested,
+// never added to the wake total a second time. Drop all TLS borrows before
+// dispatch: callbacks can re-enter UIKit or interrupt the current cycle.
 #[cfg(target_os = "ios")]
-#[derive(Clone, Copy)]
 struct Wake {
     start: Instant,
-    callbacks: [(u32, Duration); 5],
-    inside: bool,
+    late: Option<Duration>,
+    callbacks: [(u32, Duration); 6],
+    touch: [(u32, Duration); 4],
+    inside: Option<Callback>,
+    in_touch: bool,
     before_idle: Option<Instant>,
 }
 
 #[cfg(target_os = "ios")]
 thread_local! {
-    static WAKE: std::cell::Cell<Option<Wake>> = const { std::cell::Cell::new(None) };
+    static WAKE: std::cell::RefCell<Option<Wake>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(target_os = "ios")]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Callback {
     Touch,
     Pointer,
     Keyboard,
     Device,
+    Redraw,
     Other,
 }
 
@@ -677,37 +697,63 @@ impl Callback {
             WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
             | WindowEvent::CursorMoved { .. } => Self::Pointer,
             WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => Self::Keyboard,
+            WindowEvent::RedrawRequested => Self::Redraw,
             _ => Self::Other,
         }
     }
 
     pub(super) fn measure(self, run: impl FnOnce()) {
-        let Some(mut window) = WAKE.get().filter(|w| !w.inside && w.before_idle.is_none()) else {
-            return run();
-        };
-        window.inside = true;
-        WAKE.set(Some(window));
+        let cycle = WAKE.with_borrow_mut(|slot| {
+            let w = slot.as_mut().filter(|w| w.inside.is_none() && w.before_idle.is_none())?;
+            w.inside = Some(self);
+            Some(w.start)
+        });
+        let Some(cycle) = cycle else { return run() };
         let started = Instant::now();
         run();
         let elapsed = started.elapsed();
-        // Interruption or a new cycle during the callback invalidates it.
-        if WAKE.get().is_some_and(|w| w.inside && w.start == window.start) {
-            window.inside = false;
-            let (count, total) = &mut window.callbacks[self as usize];
-            *count += 1;
-            *total += elapsed;
-            WAKE.set(Some(window));
-        }
+        WAKE.with_borrow_mut(|slot| {
+            if let Some(w) = slot.as_mut().filter(|w| w.start == cycle && w.inside == Some(self)) {
+                w.inside = None;
+                let (count, total) = &mut w.callbacks[self as usize];
+                *count += 1;
+                *total += elapsed;
+            }
+        });
     }
 }
 
 #[cfg(target_os = "ios")]
-pub(super) fn before_idle() {
-    if let Some(mut wake) = WAKE.get() {
-        wake.before_idle = Some(Instant::now());
-        WAKE.set(Some(wake));
-    }
+fn touch_part<T>(part: usize, run: impl FnOnce() -> T) -> T {
+    let cycle = WAKE.with_borrow_mut(|slot| {
+        let w = slot.as_mut().filter(|w| !w.in_touch && w.inside == Some(Callback::Touch))?;
+        w.in_touch = true;
+        Some(w.start)
+    });
+    let Some(cycle) = cycle else { return run() };
+    let started = Instant::now();
+    let result = run();
+    let elapsed = started.elapsed();
+    WAKE.with_borrow_mut(|slot| {
+        if let Some(w) = slot.as_mut().filter(|w| w.start == cycle && w.in_touch) {
+            w.in_touch = false;
+            let (count, total) = &mut w.touch[part];
+            *count += 1;
+            *total += elapsed;
+        }
+    });
+    result
 }
+
+#[cfg(target_os = "ios")]
+pub(super) fn before_idle() {
+    WAKE.with_borrow_mut(|slot| {
+        if let Some(wake) = slot.as_mut() {
+            wake.before_idle = Some(Instant::now());
+        }
+    });
+}
+
 // Keep the original aggregate and nest its phases. No extra redraw or timer.
 #[cfg(target_os = "ios")]
 pub(super) struct RedrawInterval {
@@ -729,21 +775,32 @@ impl RedrawInterval {
 
 impl ApplicationHandler for Game<'_> {
     #[cfg(target_os = "ios")]
-    fn new_events(&mut self, _: &ActiveEventLoop, _: winit::event::StartCause) {
-        WAKE.set(None);
+    fn new_events(&mut self, _: &ActiveEventLoop, cause: winit::event::StartCause) {
+        let active = self.renderer.as_ref().is_some_and(|r| r.ios_capture_active());
+        WAKE.set(active.then(|| {
+            let start = Instant::now();
+            // Only ResumeTimeReached carries a deadline that was supposed to fire.
+            let late = match cause {
+                winit::event::StartCause::ResumeTimeReached { requested_resume, .. } => {
+                    Some(start.saturating_duration_since(requested_resume))
+                }
+                _ => None,
+            };
+            Wake {
+                start,
+                late,
+                callbacks: [(0, Duration::ZERO); 6],
+                touch: [(0, Duration::ZERO); 4],
+                inside: None,
+                in_touch: false,
+                before_idle: None,
+            }
+        }));
         if let Some(wait) = &mut self.redraw_finished
             && !wait.woke
         {
             wait.phase.lap("ios_redraw_to_wake");
             wait.woke = true;
-            if self.renderer.as_ref().is_some_and(|r| r.ios_capture_active()) {
-                WAKE.set(Some(Wake {
-                    start: Instant::now(),
-                    callbacks: [(0, Duration::ZERO); 5],
-                    inside: false,
-                    before_idle: None,
-                }));
-            }
         }
     }
 
