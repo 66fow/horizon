@@ -5191,6 +5191,16 @@ impl Renderer {
                 },
                 on_off(gpu_timer.is_some()),
             ));
+            #[cfg(target_os = "ios")]
+            if let Some(reason) = gpu_culling_offer.reason() {
+                // Report the actual capability gates separately from the adapter label.
+                log::info!(
+                    "Horizon iOS GPU culling: adapter={:?} indirect_count={} vanilla_flat={} reason={reason}",
+                    adapter_info.device_type,
+                    device.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
+                    flat.as_ref().is_some_and(|f| f.min_sections != usize::MAX),
+                );
+            }
         }
         let mut world_primitives =
             world_primitives::WorldPrimitives::new(&device, (frame_format, linear_light));
