@@ -614,22 +614,36 @@ impl<A: ApplicationHandler + ?Sized> ApplicationHandler for BigStack<'_, A> {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        window_handler::Callback::Other.measure(|| self.run(|app| app.resumed(event_loop)));
+        #[cfg(not(target_os = "ios"))]
         self.run(|app| app.resumed(event_loop));
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ()) {
+        #[cfg(target_os = "ios")]
+        window_handler::Callback::Other.measure(|| self.run(|app| app.user_event(event_loop, event)));
+        #[cfg(not(target_os = "ios"))]
         self.run(|app| app.user_event(event_loop, event));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(target_os = "ios")]
+        window_handler::Callback::window(&event).measure(|| self.run(|app| app.window_event(event_loop, id, event)));
+        #[cfg(not(target_os = "ios"))]
         self.run(|app| app.window_event(event_loop, id, event));
     }
 
     fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        #[cfg(target_os = "ios")]
+        window_handler::Callback::Device.measure(|| self.run(|app| app.device_event(event_loop, id, event)));
+        #[cfg(not(target_os = "ios"))]
         self.run(|app| app.device_event(event_loop, id, event));
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        window_handler::before_idle();
         self.run(|app| app.about_to_wait(event_loop));
     }
 
@@ -642,6 +656,9 @@ impl<A: ApplicationHandler + ?Sized> ApplicationHandler for BigStack<'_, A> {
     }
 
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        window_handler::Callback::Other.measure(|| self.run(|app| app.memory_warning(event_loop)));
+        #[cfg(not(target_os = "ios"))]
         self.run(|app| app.memory_warning(event_loop));
     }
 }
