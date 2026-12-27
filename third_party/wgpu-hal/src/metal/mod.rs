@@ -678,16 +678,34 @@ impl core::borrow::Borrow<dyn crate::DynTexture> for SurfaceTexture {
 unsafe impl Send for SurfaceTexture {}
 unsafe impl Sync for SurfaceTexture {}
 
-/// Profile one Metal submission without waiting for the GPU. Times use the
-/// mach_absolute_time clock, in ns. The completion path runs on a driver
-/// thread; implementations must not block, reenter Metal, or unwind.
+// Scope the stamp to the calling thread's synchronous submit. Reuse the
+// existing Metal fence callback: no device poll or additional command buffer.
 #[cfg(target_os = "ios")]
-pub trait CommandProbe: Send + Sync {
-    /// Just before the last user command buffer is committed.
-    fn committing(&self, host_ns: u64, buffers: usize);
-    /// CPU submit, GPU start/end of that last buffer, and CPU completion.
-    /// Metal may return zero for unavailable GPU timestamps.
-    fn completed(&self, submit_ns: u64, start_ns: u64, end_ns: u64, callback_ns: u64);
+type CompletionProbe = (std::time::Instant, Arc<atomic::AtomicU64>);
+
+#[cfg(target_os = "ios")]
+std::thread_local! {
+    static COMPLETION_PROBE: core::cell::Cell<Option<CompletionProbe>> =
+        const { core::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "ios")]
+impl Queue {
+    /// Store elapsed nanoseconds from CPU submission to the Metal callback.
+    /// The caller supplies a fresh stamp: zero means completion not observed.
+    pub fn with_completion_probe<T>(stamp: Arc<atomic::AtomicU64>, submit: impl FnOnce() -> T) -> T {
+        struct Restore<'a>(&'a core::cell::Cell<Option<CompletionProbe>>, Option<CompletionProbe>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1.take());
+            }
+        }
+        COMPLETION_PROBE.with(|probe| {
+            let previous = probe.replace(Some((std::time::Instant::now(), stamp)));
+            let _restore = Restore(probe, previous);
+            submit()
+        })
+    }
 }
 
 #[cfg(target_os = "ios")]
@@ -705,40 +723,38 @@ fn metal_ns(seconds: f64) -> u64 {
     }
 }
 
+// One stamp for the existing Metal present command buffer. Fields (ns):
+// presentedTime (MAX = reported zero), CPU commit, GPU start, GPU end,
+// completion delivery, presented delivery, and a transaction flag (0/1).
 #[cfg(target_os = "ios")]
-type CompletionProbe = (u64, Arc<dyn CommandProbe>);
+type PresentProbe = (Arc<[atomic::AtomicU64; 7]>, bool);
 
 #[cfg(target_os = "ios")]
 std::thread_local! {
-    static COMPLETION_PROBE: core::cell::Cell<Option<CompletionProbe>> =
+    static PRESENT_PROBE: core::cell::Cell<Option<PresentProbe>> =
         const { core::cell::Cell::new(None) };
-    static PRESENT_PROBE: core::cell::Cell<Option<Arc<atomic::AtomicU64>>> =
-        const { core::cell::Cell::new(None) };
-}
-
-#[cfg(target_os = "ios")]
-fn scoped_probe<P, T>(cell: &core::cell::Cell<Option<P>>, value: P, f: impl FnOnce() -> T) -> T {
-    struct Restore<'a, P>(&'a core::cell::Cell<Option<P>>, Option<P>);
-    impl<P> Drop for Restore<'_, P> {
-        fn drop(&mut self) {
-            self.0.set(self.1.take());
-        }
-    }
-    let _restore = Restore(cell, cell.replace(Some(value)));
-    f()
 }
 
 #[cfg(target_os = "ios")]
 impl Queue {
-    /// Observe the next synchronous submission on this thread.
-    pub fn with_completion_probe<T>(stamp: Arc<dyn CommandProbe>, submit: impl FnOnce() -> T) -> T {
-        COMPLETION_PROBE.with(|probe| scoped_probe(probe, (probe_clock_ns(), stamp), submit))
-    }
-
-    /// Observe one synchronous present. Zero: pending; MAX: no presentation
-    /// timestamp. Positive timestamps use Metal host nanoseconds.
-    pub fn with_present_probe<T>(stamp: Arc<atomic::AtomicU64>, present: impl FnOnce() -> T) -> T {
-        PRESENT_PROBE.with(|probe| scoped_probe(probe, stamp, present))
+    /// Attach only to the synchronous present on this thread. Never retain
+    /// the drawable or wait for either handler from the render thread.
+    pub fn with_present_probe<T>(
+        stamp: Arc<[atomic::AtomicU64; 7]>,
+        detail: bool,
+        present: impl FnOnce() -> T,
+    ) -> T {
+        struct Restore<'a>(&'a core::cell::Cell<Option<PresentProbe>>, Option<PresentProbe>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1.take());
+            }
+        }
+        PRESENT_PROBE.with(|probe| {
+            let previous = probe.replace(Some((stamp, detail)));
+            let _restore = Restore(probe, previous);
+            present()
+        })
     }
 }
 
@@ -801,24 +817,15 @@ impl crate::Queue for Queue {
                 }
             }
 
-            #[cfg(target_os = "ios")]
-            let probe = COMPLETION_PROBE.with(|probe| probe.take());
             let extra_command_buffer = {
                 let fence_sync = Arc::clone(&signal_fence.sync);
                 #[cfg(target_os = "ios")]
-                let completion = probe.clone();
-                let block = block2::RcBlock::new(move |_cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                let probe = COMPLETION_PROBE.with(|probe| probe.take());
+                let block = block2::RcBlock::new(move |_cmd_buf| {
                     #[cfg(target_os = "ios")]
-                    if let Some((submit_ns, stamp)) = &completion {
-                        let callback_ns = probe_clock_ns();
-                        // SAFETY: Metal keeps the completed buffer alive during this block.
-                        let buffer = unsafe { _cmd_buf.as_ref() };
-                        stamp.completed(
-                            *submit_ns,
-                            metal_ns(buffer.GPUStartTime()),
-                            metal_ns(buffer.GPUEndTime()),
-                            callback_ns,
-                        );
+                    if let Some((start, stamp)) = &probe {
+                        let ns = start.elapsed().as_nanos() as u64;
+                        stamp.store(ns.max(1), atomic::Ordering::Release);
                     }
                     *fence_sync.0.lock() = signal_value;
                     fence_sync.1.notify_all();
@@ -865,12 +872,6 @@ impl crate::Queue for Queue {
             };
 
             for cmd_buffer in command_buffers {
-                #[cfg(target_os = "ios")]
-                if let Some((_, stamp)) = &probe {
-                    if command_buffers.last().is_some_and(|last| core::ptr::eq(*cmd_buffer, *last)) {
-                        stamp.committing(probe_clock_ns(), command_buffers.len());
-                    }
-                }
                 cmd_buffer.raw.commit();
                 // One command buffer per `end_encoding` call moves from the
                 // "created but not yet submitted" bucket into the submitted
@@ -900,22 +901,44 @@ impl crate::Queue for Queue {
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) Present")));
 
             #[cfg(target_os = "ios")]
-            if let Some(stamp) = PRESENT_PROBE.with(|probe| probe.take()) {
-                // Capture only the stamp: retaining the drawable here would
-                // itself delay recycling it. A skipped frame reports zero.
+            let probe = PRESENT_PROBE.with(|probe| probe.take());
+            #[cfg(target_os = "ios")]
+            if let Some((stamp, detail)) = &probe {
+                use atomic::Ordering::{Relaxed, Release};
+                stamp[6].store(u64::from(texture.present_with_transaction), Relaxed);
+                let display = Arc::clone(stamp);
                 let block = block2::RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
-                    // SAFETY: Metal passes this drawable for the block's lifetime.
+                    let delivered = probe_clock_ns();
+                    // SAFETY: Metal keeps the drawable alive while calling the block.
                     let ns = metal_ns(unsafe { drawable.as_ref() }.presentedTime());
-                    stamp.store(if ns == 0 { u64::MAX } else { ns }, atomic::Ordering::Release);
+                    display[5].store(delivered, Relaxed);
+                    display[0].store(if ns == 0 { u64::MAX } else { ns }, Release);
                 });
-                // SAFETY: the drawable copies the block before this call returns.
+                // SAFETY: Metal copies the block. It owns just an Arc, not the drawable.
                 unsafe { texture.drawable.addPresentedHandler(block2::RcBlock::as_ptr(&block)) };
+                if *detail {
+                    let timing = Arc::clone(stamp);
+                    let block = block2::RcBlock::new(move |buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                        let delivered = probe_clock_ns();
+                        // SAFETY: the completed buffer is live for this callback.
+                        let buf = unsafe { buf.as_ref() };
+                        timing[2].store(metal_ns(buf.GPUStartTime()), Relaxed);
+                        timing[3].store(metal_ns(buf.GPUEndTime()), Relaxed);
+                        timing[4].store(delivered, Release);
+                    });
+                    // SAFETY: installed before commit; Metal copies the block.
+                    unsafe { command_buffer.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
+                }
             }
             // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
             if !texture.present_with_transaction {
                 command_buffer.presentDrawable(&texture.drawable);
             }
 
+            #[cfg(target_os = "ios")]
+            if let Some((stamp, _)) = &probe {
+                stamp[1].store(probe_clock_ns(), atomic::Ordering::Release);
+            }
             command_buffer.commit();
 
             if texture.present_with_transaction {
