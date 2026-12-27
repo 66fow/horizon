@@ -701,6 +701,23 @@ mod oit;
 mod oit_features;
 pub(crate) mod output;
 mod output_apply;
+
+/// First inactive eligibility condition, in frame limiter order.
+#[cfg(target_os = "ios")]
+#[derive(Clone, Copy)]
+pub enum IosFifoPause {
+    Focus,
+    Title,
+    Player,
+    Screen,
+    Ime,
+    Fps,
+    Unsettled,
+}
+
+fn ios_hud_marker_enabled() -> bool {
+    option_env!("HORIZON_IOS_HUD_MARKER") == Some("1")
+}
 mod pack_atlas;
 mod pack_center_depth;
 pub mod pack_draw;
@@ -5967,11 +5984,12 @@ impl Renderer {
         self.suspended = !drawable_size(width, height, max);
         if self.suspended {
             #[cfg(target_os = "ios")]
-            self.ios_fifo_stage.reset_recovery();
+            self.ios_fifo_stage.reset_output(&mut self.ios_fifo_capture);
             return;
         }
         #[cfg(target_os = "ios")]
         {
+            self.ios_fifo_stage.reset_output(&mut self.ios_fifo_capture);
             self.ios_fifo_stage = Default::default();
         }
         self.config.width = width;
@@ -7299,7 +7317,7 @@ impl Renderer {
     /// wgpu configured before, which acquisition reports as a validation error.
     fn configure_surface(&mut self) {
         #[cfg(target_os = "ios")]
-        self.ios_fifo_stage.reset_recovery();
+        self.ios_fifo_stage.reset_output(&mut self.ios_fifo_capture);
         self.frame_gen.stop_to_configure();
         // The submit thread may still present to the old swapchain.
         self.queue.wait();
@@ -8667,7 +8685,7 @@ impl Renderer {
             // passes here would spend a TAA phase and mutate shader-pack history.
             self.flush_frame_export_uploads();
             #[cfg(target_os = "ios")]
-            self.ios_fifo_stage.reset_recovery();
+            self.ios_fifo_stage.reset_output(&mut self.ios_fifo_capture);
             return Ok(false);
         }
         // A scene capture describes a world, unlike a screenshot of what was presented.
@@ -8687,7 +8705,7 @@ impl Renderer {
         if !matches!(rendered, Ok(true)) {
             self.acquired_at = None;
             self.ios_pacing.pause();
-            self.ios_fifo_stage.reset_recovery();
+            self.ios_fifo_stage.reset_output(&mut self.ios_fifo_capture);
         }
         #[cfg(target_os = "ios")]
         {
@@ -8743,7 +8761,14 @@ impl Renderer {
         let started = Instant::now();
         #[cfg(target_os = "ios")]
         let (acquired, next_drawable) = crate::spans::time("surface_acquire", || {
-            if self.ios_fifo_capture.is_some() || self.ios_recovery_enabled {
+            if let Some(stats) = &mut self.ios_fifo_capture {
+                let (frame, wait, end) = wgpu::hal::metal::Surface::trace_next_drawable(
+                    stats.trace_drawable_clock(),
+                    || surface.get_current_texture(),
+                );
+                stats.drawable_end_ns = end;
+                (frame, wait)
+            } else if self.ios_recovery_enabled {
                 wgpu::hal::metal::Surface::time_next_drawable(|| surface.get_current_texture())
             } else {
                 (surface.get_current_texture(), None)
@@ -9165,7 +9190,7 @@ impl Renderer {
                 self.ios_fifo_stage.target(&self.device, &self.config)
             }
         } else {
-            self.ios_fifo_stage.reset_recovery();
+            self.ios_fifo_stage.ineligible(&mut self.ios_fifo_capture);
             None
         };
         #[cfg(not(target_os = "ios"))]
@@ -13949,7 +13974,7 @@ impl Renderer {
             })
         });
         let Some(mut encoder) = encoder else {
-            self.ios_fifo_stage.disable();
+            self.ios_fifo_stage.disable(&mut self.ios_fifo_capture);
             self.refusal = Some(NotDrawn::NoRoom);
             return Ok(None);
         };
@@ -13964,7 +13989,7 @@ impl Renderer {
         }
         if size != drawable.texture.size() || format != drawable.texture.format() {
             drop(drawable);
-            self.ios_fifo_stage.disable();
+            self.ios_fifo_stage.disable(&mut self.ios_fifo_capture);
             self.configure_surface();
             self.refusal = Some(NotDrawn::Outdated);
             return Ok(None);
@@ -13982,7 +14007,7 @@ impl Renderer {
             })
         });
         if copied.is_none() {
-            self.ios_fifo_stage.disable();
+            self.ios_fifo_stage.disable(&mut self.ios_fifo_capture);
             self.refusal = Some(NotDrawn::NoRoom);
             return Ok(None);
         }
@@ -14040,7 +14065,7 @@ impl Renderer {
         };
         // On Staged SDR, the final HUD pass can stamp the scene itself.
         // Keep the standalone marker if any culling readback may follow it.
-        let hud_is_last = option_env!("HORIZON_IOS_HUD_MARKER") != Some("0")
+        let hud_is_last = (!cfg!(target_os = "ios") || ios_hud_marker_enabled())
             && staged.as_ref() == Some(&target_texture)
             && world.as_ref().is_some_and(|w| !w.culling && w.gpu_stats.is_none());
         let (readback, tone_mapped, hud_stamped) = self.draw_overlay(
