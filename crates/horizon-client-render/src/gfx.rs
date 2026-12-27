@@ -14319,7 +14319,12 @@ impl Renderer {
             let present = Instant::now();
             // UIKit's pre_present_notify is empty. Present directly after submit,
             // before polling readbacks or running any completion callbacks.
-            crate::spans::time("present", || self.queue.present(drawable));
+            crate::spans::time("present", || {
+                #[cfg(target_os = "ios")]
+                self.present_profiled(drawable);
+                #[cfg(not(target_os = "ios"))]
+                self.queue.present(drawable);
+            });
             #[cfg(target_os = "ios")]
             self.record_ios_present(touch, false);
             self.confirm_hdr_present();
@@ -14450,7 +14455,12 @@ impl Renderer {
             if first_frame {
                 startup_step(format_args!("presenting the first frame"));
             }
-            crate::spans::time("present", || self.queue.present(surface_frame));
+            crate::spans::time("present", || {
+                #[cfg(target_os = "ios")]
+                self.present_profiled(surface_frame);
+                #[cfg(not(target_os = "ios"))]
+                self.queue.present(surface_frame);
+            });
             #[cfg(target_os = "ios")]
             self.record_ios_present(touch, staged.is_some());
             self.confirm_hdr_present();
