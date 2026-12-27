@@ -23,8 +23,8 @@ use super::OsFeatures;
 #[derive(Clone, Copy)]
 enum DrawableProbe {
     Off,
-    Armed,
-    Ready(std::time::Duration),
+    Armed(bool),
+    Ready(std::time::Duration, Option<u64>),
 }
 
 #[cfg(target_os = "ios")]
@@ -55,6 +55,16 @@ impl super::Surface {
     /// No measurement if the backend never asks the layer for a drawable.
     #[cfg(target_os = "ios")]
     pub fn time_next_drawable<T>(acquire: impl FnOnce() -> T) -> (T, Option<std::time::Duration>) {
+        let (result, elapsed, _) = Self::trace_next_drawable(false, acquire);
+        (result, elapsed)
+    }
+
+    /// Also sample the return time in Metal uptime nanoseconds during a detailed capture.
+    #[cfg(target_os = "ios")]
+    pub fn trace_next_drawable<T>(
+        detailed: bool,
+        acquire: impl FnOnce() -> T,
+    ) -> (T, Option<std::time::Duration>, Option<u64>) {
         struct Restore<'a>(&'a core::cell::Cell<DrawableProbe>, DrawableProbe);
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
@@ -62,13 +72,12 @@ impl super::Surface {
             }
         }
         DRAWABLE_PROBE.with(|probe| {
-            let _restore = Restore(probe, probe.replace(DrawableProbe::Armed));
+            let _restore = Restore(probe, probe.replace(DrawableProbe::Armed(detailed)));
             let result = acquire();
-            let time = match probe.get() {
-                DrawableProbe::Ready(elapsed) => Some(elapsed),
-                _ => None,
-            };
-            (result, time)
+            match probe.get() {
+                DrawableProbe::Ready(elapsed, end) => (result, Some(elapsed), end),
+                _ => (result, None, None),
+            }
         })
     }
 
@@ -439,12 +448,16 @@ impl crate::Surface for super::Surface {
 
         let acquired = autoreleasepool(|_| {
             #[cfg(target_os = "ios")]
-            let started = matches!(DRAWABLE_PROBE.get(), DrawableProbe::Armed)
-                .then(std::time::Instant::now);
+            let started = match DRAWABLE_PROBE.get() {
+                DrawableProbe::Armed(detail) => Some((std::time::Instant::now(), detail)),
+                _ => None,
+            };
             let next = render_layer.nextDrawable();
             #[cfg(target_os = "ios")]
-            if let Some(start) = started {
-                DRAWABLE_PROBE.set(DrawableProbe::Ready(start.elapsed()));
+            if let Some((start, detail)) = started {
+                let elapsed = start.elapsed();
+                let end = detail.then(super::probe_clock_ns);
+                DRAWABLE_PROBE.set(DrawableProbe::Ready(elapsed, end));
             }
             next.map(|drawable| (drawable.to_owned(), drawable.texture().to_owned()))
         });
