@@ -2,7 +2,7 @@
 # Called inside rust:alpine3.22 by game-build.yml, without release credentials.
 set -eu
 
-apk add --no-cache build-base pkgconf linux-headers alsa-lib-dev eudev-dev python3 git bash
+apk add --no-cache build-base cmake pkgconf linux-headers alsa-lib-dev eudev-dev python3 git bash
 git config --global --add safe.directory /work
 # Match the shared release/SDK pin, not the image's bundled Rust or the moving stable channel.
 bash tools/ci/rustup_install.sh --profile minimal --component llvm-tools
@@ -14,7 +14,7 @@ export RUSTFLAGS='-C target-feature=-crt-static'
 target=x86_64-unknown-linux-musl
 bin="target/$target/release"
 cargo build --release --locked --target "$target" \
-  -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl \
+  -p horizon-official --bin horizon-official -p horizon-ctl --bin horizon-ctl \
   -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
 # The official game (horizon-client's with Horizon's own parts, docs/layers.md) is what players
 # get, under the game's name.

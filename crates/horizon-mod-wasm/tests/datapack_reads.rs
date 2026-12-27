@@ -1,6 +1,4 @@
 //! Run the declaring guest through Wasmtime and the generated Host imports.
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 use mod_api::__private::game::BackendRefOf;
 use mod_api::*;
 struct World(
@@ -15,6 +13,7 @@ impl Host for World {
 }
 impl Backend for World {}
 mod_api::impl_backend_areas!(World, except(levels));
+impl mod_api::prelude::LevelsClientBackend for World {}
 mod_api::impl_host_areas!(World, except(levels, keys));
 impl mod_api::prelude::LevelsHost for World {
     fn is_loaded(&self, id: &str) -> bool {
@@ -163,7 +162,7 @@ fn real_wasm_datapack_reads_preserve_values_and_ordering() {
             std::cell::Cell::new([0; 3]),
             std::cell::Cell::new(false),
         );
-        mod_api::testing::with_mods(loaded.mods.into(), || {
+        mod_api::testing::with_mods(loaded.into_mods().into(), || {
             mod_api::__private::mark_game_thread();
             let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
             mod_api::dispatch_server_started(&mut world, true);

@@ -320,10 +320,10 @@ impl ParsingContext<'_> {
         //    type_qualifier SEMICOLON type_qualifier IDENTIFIER SEMICOLON
         //    type_qualifier IDENTIFIER identifier_list SEMICOLON
 
-        if self.peek_type_qualifier(frontend) || self.peek_type_name(frontend) {
+        if self.peek_type_qualifier(frontend) || self.peek_type_name(frontend, ctx) {
             let mut qualifiers = self.parse_type_qualifiers(frontend, ctx)?;
 
-            if self.peek_type_name(frontend) {
+            if self.peek_type_name(frontend, ctx) {
                 // This branch handles variables and function prototypes and if
                 // external is true also function definitions
                 let (ty, mut meta) = self.parse_type(frontend, ctx)?;
@@ -641,10 +641,18 @@ impl ParsingContext<'_> {
     ) -> Result<u32> {
         let mut span = 0;
         let mut align = Alignment::ONE;
+        let mut last_meta: Span;
 
         loop {
-            // TODO: type_qualifier
-
+            // Precision qualifiers are allowed on structure members, but Naga uses
+            // full precision. Accept one qualifier as in a declaration, without
+            // changing the member type or layout. Other qualifiers remain errors.
+            if self
+                .peek(frontend)
+                .is_some_and(|t| matches!(t.value, TokenValue::PrecisionQualifier(_)))
+            {
+                self.bump(frontend)?;
+            }
             let (base_ty, mut meta) = self.parse_type_non_void(frontend, ctx)?;
 
             loop {
@@ -653,6 +661,7 @@ impl ParsingContext<'_> {
                 self.parse_array_specifier(frontend, ctx, &mut meta, &mut ty)?;
 
                 meta.subsume(name_meta);
+                last_meta = meta;
 
                 let info = offset::calculate_offset(
                     ty,
@@ -674,7 +683,13 @@ impl ParsingContext<'_> {
                     offset: span,
                 });
 
-                span += info.span;
+                span = span
+                    .checked_add(info.span)
+                    .filter(|span| *span <= crate::valid::MAX_TYPE_SIZE)
+                    .ok_or(Error {
+                        kind: ErrorKind::TypeTooLarge,
+                        meta,
+                    })?;
 
                 if self.bump_if(frontend, TokenValue::Comma).is_none() {
                     break;
@@ -689,6 +704,12 @@ impl ParsingContext<'_> {
         }
 
         span = align.round_up(span);
+        if span > crate::valid::MAX_TYPE_SIZE {
+            return Err(Error {
+                kind: ErrorKind::TypeTooLarge,
+                meta: last_meta,
+            });
+        }
 
         Ok(span)
     }

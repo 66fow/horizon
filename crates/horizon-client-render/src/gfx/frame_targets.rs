@@ -23,8 +23,10 @@ pub(crate) enum Kind {
     Transparency,
     Visibility,
     FrameGeneration,
+    ModFrameGeneration,
     ShadowDraws,
     Buffers,
+    SceneDepth,
     PackAtlas,
     Pack,
 }
@@ -41,11 +43,17 @@ impl Kind {
             Kind::Transparency => "Improved Transparency is off until the window's size changes",
             Kind::Visibility => "solid terrain draws without the visibility buffer",
             Kind::FrameGeneration => "frame generation is off until the window's size changes",
+            Kind::ModFrameGeneration => {
+                "a mod's frame generation is off until the window's size changes"
+            }
             Kind::ShadowDraws => {
                 "a shader pack's shadow map takes its solid terrain from the flat list until there \
                  is room for its indirect draws"
             }
             Kind::Buffers => "a frame that needs a larger buffer is skipped",
+            Kind::SceneDepth => {
+                "mod pipelines read the scene depth as sky until there is room for it"
+            }
             Kind::PackAtlas => "no room for the shader pack's block atlas; the pack is not loaded",
             Kind::Pack => {
                 "no room for what the shader pack draws into; frames are skipped until there is"
@@ -88,7 +96,7 @@ pub(crate) fn screenshot_frame() -> bool {
     SCREENSHOT.get()
 }
 
-/// A window frame begins: no `made` in it has found no room yet.
+/// A frame begins: no checked allocation in it has found no room yet.
 pub(crate) fn begin_frame() {
     OUT_OF_MEMORY.set(false);
 }
@@ -101,6 +109,12 @@ pub(crate) fn made<T>(device: &wgpu::Device, kind: Kind, make: impl FnOnce() -> 
     if SCREENSHOT.get() {
         return Some(make());
     }
+    checked(device, kind, make)
+}
+
+/// Persistent resources that outlive a scaled screenshot must be checked before replacing
+/// the previous resource, even inside the screenshot's own scopes.
+pub(crate) fn checked<T>(device: &wgpu::Device, kind: Kind, make: impl FnOnce() -> T) -> Option<T> {
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let value = make();
@@ -172,6 +186,18 @@ pub(super) fn warn_frame_lost(error: &wgpu::Error) {
     }
 }
 
+/// The window result and any one-shot atlas writes the frame's commands didn't carry.
+pub(crate) fn finish_frame(
+    accepted: crate::Result<bool>,
+    scaled: bool,
+    patches: &[crate::font::Patch],
+) -> (crate::Result<bool>, &[crate::font::Patch]) {
+    match accepted {
+        Ok(true) => (Ok(!scaled), &[]),
+        other => (other, patches),
+    }
+}
+
 /// What a window frame given up after it took its swapchain image still holds.
 pub(super) struct Abandoned {
     /// The frame's commands, where they hold nothing that failed (a buffer that could not
@@ -181,8 +207,8 @@ pub(super) struct Abandoned {
     /// The section copies staged before the frame.
     pub copies: Option<wgpu::CommandBuffer>,
     pub surface: Option<wgpu::SurfaceTexture>,
-    /// Frame generation's pair, taken from its present thread.
-    pub generated: Option<(wgpu::Texture, wgpu::Texture)>,
+    /// Frame generation's frames, taken from its present thread.
+    pub generated: Option<super::frame_gen::Frames>,
     /// A screenshot the frame took, asked for again.
     pub screenshot: Option<super::ScreenshotRequest>,
     /// The frame's own scopes, still open: read first, and where they caught running out of
@@ -198,7 +224,7 @@ impl Abandoned {
         encoder: wgpu::CommandEncoder,
         copies: Option<wgpu::CommandBuffer>,
         surface: Option<wgpu::SurfaceTexture>,
-        generated: Option<(wgpu::Texture, wgpu::Texture)>,
+        generated: Option<super::frame_gen::Frames>,
         backstop: Option<super::GpuChecks>,
     ) -> Self {
         Self {
@@ -233,6 +259,14 @@ impl super::Renderer {
             }
             if let Some(mesh_terrain) = &mut self.mesh_terrain {
                 mesh_terrain.forget_uploads();
+            }
+            // Its quads' bits were to be cleared, and its buffers may be what failed.
+            if let Some(quads) = &mut self.quad_cull {
+                quads.reset();
+            }
+            // Its depth target may be one the dropped encoder made, or failed to make.
+            if let Some(primitives) = &mut self.pack_primitives {
+                primitives.release();
             }
         }
         self.frame_lost |= encoder.is_none();

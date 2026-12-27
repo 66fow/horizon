@@ -12,7 +12,7 @@ It runs at **https://telemetry.playhorizon.dev** (`DEFAULT_ENDPOINT` in `crates/
 | | |
 |---|---|
 | `POST /v1/batch` | A zstd batch (`Content-Encoding: zstd`, at most 256 KiB, 1 MiB inflated, 64 items). Returns 204. Returns 400 for a bad batch, 413 for one too large, 415 if it is not zstd, 429 when over a limit. |
-| `DELETE /v1/installs/<id>` | Deletes everything that install sent. Its share of the daily totals is rebuilt at once. |
+| `DELETE /v1/installs/<id>` | Deletes everything that install sent, given its delete secret as `Authorization: Bearer <secret>` (the secret stays on the player's machine; its batches carry only its SHA-256, which is what the server stores and compares in constant time). 403 without a valid secret, or while the install has rows but no registered hash. Legacy exception: for an install with rows but no registered hash, the first hash any batch registers sticks, so knowing the ID is enough to register a chosen hash with one crafted batch and then delete its earlier rows with that secret, or to block the owner's deletion by registering first; once the owner's own batch registers a hash, a valid deletion removes its earlier rows too. 400 for a bad ID. Its share of the daily totals is rebuilt at once. |
 | `GET /v1/aggregate?days=30` | The totals the website reads. Cached 10 minutes, with `Access-Control-Allow-Origin` set to the website. 429 over the address's read limit; 503 when building an uncached window would pass the hour's build budget; 400 for a `days` outside `HORIZON_TELEMETRY_AGGREGATE_DAYS` when that is set. |
 | `GET /v1/benchmarks/summary` | Players' benchmark uploads grouped by GPU, CPU, render distance and game, for the website's Benchmarks page (below). Cached 10 minutes, same `Access-Control-Allow-Origin`. |
 | `GET /v1/export/benchmarks?after=<id>&limit=100` | Owner-only: the raw benchmark reports, oldest first, `{"reports": [{"id", "day", "version", "report"}], "next": <id>\|null}` (pass `next` as `after`). No install ID. Needs `Authorization: Bearer <TELEMETRY_EXPORT_TOKEN>`: 401 without it, 404 while the server has no token, gzip if the client accepts it, never cached. |
@@ -57,9 +57,13 @@ Frame rates are whole numbers, milliseconds have one decimal under 10, megabytes
 - `systems`: each distinct machine description once. Sessions point at it.
 - `perf`: one row per session, in columns, its frame and tick summaries as 80-byte blobs.
 - `reports`: crash and bug reports and benchmarks, their data compressed with zstd.
+- `install_secrets`: per install, the SHA-256 of its delete secret (never the secret), from the `delete_hash` its batches carry; the first hash registered sticks. An install with rows but no registered hash cannot be deleted remotely until a batch registers one, and its rows expire as usual meanwhile — but that first registration is unauthenticated, so anyone who knows such an install's ID can register a hash of their choosing and then delete its rows, or block the owner by registering first; once the owner's own batch registers a hash, deleting the install removes all its rows.
 - `perf_daily`: the totals per day, rebuilt from `perf` when a day changes (new sessions, a deletion).
+- `perf_breakdown_daily`, `perf_slow_frames_daily`: the hardware-class and slow-frame totals per day, with that day's distinct installs, rebuilt with `perf_daily` and dropped with the raw rows when they expire. They carry install IDs while retained. Triggers on `perf` delete a day's summary rows whenever one of its raw rows is deleted and mark every raw insert or delete in `perf_summary_dirty`, so running a build from before these tables on the same file still strips the summary copies on deletion and expiry at once and the next aggregate rebuilds its changed days from the remaining raw rows. `schema_migrations` records that creation and the historical-day backfill completed atomically; if it survives without both tables, either trigger, or `perf_summary_dirty`, the next open seeds every retained day again, and days with no raw rows are pruned. For a manual rollback, drop `perf_summary_insert` and `perf_summary_delete` first (they belong to `perf` and name the summary tables), then `perf_breakdown_daily`, `perf_slow_frames_daily` and `perf_summary_dirty`, and delete the `perf_breakdown_daily_v1` row from `schema_migrations`.
 
-Measured: **about 190 bytes per play session** on disk, indexes included (`tests/server.rs`, 10 000 sessions). 1 000 players playing twice a day for 180 days is about 70 MB.
+Measured: **about 200 bytes per play session** on disk, indexes included (`tests/server.rs`, 10 000 sessions, ten sessions per install-day). The daily breakdown and slow-frame tables add about 100 bytes per install-day while their raw rows are retained (more on days with slow frames), so 1 000 players playing twice a day for 180 days is about 70 MB of raw rows plus about 18 MB of summaries.
+
+`examples/aggregate_bench.rs` builds a deterministic fixture (20 000 sessions, 500 installs, 30 days) and prints the daily aggregate median against the old raw-row queries and SHA-256 hashes of `breakdowns` and `slow_frames`: `cargo run --release --manifest-path crates/horizon-telemetry-server/Cargo.toml --example aggregate_bench -- target/aggregate_bench.sqlite3 --overwrite`. Without `--overwrite`, an existing database path is refused.
 
 The live count's history (`src/history.rs`) is three small tables of totals, never sessions: `live_minute` (one row a minute, kept `LIVE_MINUTE_DAYS`, 7), `live_hour` (sum, sample count, peak and its minute, kept `LIVE_HOUR_DAYS`, 90) and `live_day` (the same per UTC day, kept for good). The server writes one sample a minute, starting a whole window (2 minutes) after it starts so a restart doesn't record a dip. About 1 MB a year. The `official_` tables hold the official server's player count the same way, from a server-list status ping every minute (`HORIZON_TELEMETRY_OFFICIAL_SERVER`, default `horizon_telemetry::server_status::OFFICIAL_STATUS_ADDRESS`, the SRV target of the official address since this server doesn't look SRV up; `off` for none); a minute it didn't answer has no row.
 
@@ -69,13 +73,13 @@ The day stored is the day the server received an item. The sender's IP address i
 
 The hub keeps votes as an item ID and the browser's random ID, and bug reports as their text, for `HORIZON_TELEMETRY_HUB_KEEP_DAYS` (90). Its rate limits key their buckets by a hash of the address with a key drawn at each start, in memory.
 
-Raw rows are deleted after `HORIZON_TELEMETRY_RETENTION_DAYS` (180). The daily totals stay; they hold no install ID.
+Raw rows are deleted after `HORIZON_TELEMETRY_RETENTION_DAYS` (180). The `perf_daily` totals stay; they hold no install ID. The breakdown and slow-frame daily tables go with the raw rows.
 
 ## Settings
 
 All are environment variables:
 
-- `PORT`
+- `HOST`, the IP address to listen on (`0.0.0.0`, every interface), and `PORT` (8080). A value that doesn't parse (`HOST=localhost`, an address with its port) stops the server at start, and the start line names the address bound
 - `HORIZON_TELEMETRY_DB`
 - `HORIZON_TELEMETRY_RETENTION_DAYS` (180)
 - `HORIZON_TELEMETRY_MIN_INSTALL_DAYS` (5)

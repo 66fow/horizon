@@ -6,19 +6,20 @@
 </p>
 
 <p align="center">
-  <b>Minecraft 26.3, rewritten from scratch in Rust.</b><br>
+  <b>Minecraft 26.4.1, rewritten from scratch in Rust.</b><br>
   Play on existing worlds and servers.
 </p>
 
 <p align="center">
   <a href="https://playhorizon.dev/download"><img src="docs/media/readme/download-button.png" alt="Download the Horizon launcher for Windows, macOS and Linux" width="400"></a><br>
-  <sub>You need your own copy of Minecraft: Java Edition.</sub>
+  <sub>You need your own copy of Minecraft: Java Edition. Download Horizon only from playhorizon.dev or this repository's <a href="https://github.com/horizon-rust/horizon/releases">Releases</a>. Other sources are not Horizon. See <a href="docs/security.md#official-download-sources">official download sources</a>.</sub>
 </p>
 
 <p align="center">
   <a href="https://playhorizon.dev/docs/install"><b>Install guide</b></a> ·
   <a href="https://playhorizon.dev/docs/"><b>Docs</b></a> ·
   <a href="https://playhorizon.dev/mods"><b>Mods</b></a> ·
+  <a href="#official-smp"><b>SMP</b></a> ·
   <a href="https://discord.gg/playhorizon"><b>Discord</b></a>
 </p>
 
@@ -31,7 +32,14 @@
 </p>
 
 <p align="center">
-  <sub>*Against Java Edition with Sodium, Lithium, FerriteCore and ImmediatelyFast on a Ryzen 7 9800X3D with an RTX 5080. More computers on the <a href="https://playhorizon.dev/benchmarks">benchmarks page</a>.</sub>
+  <sub>*<a href="benchmarks/perf/windows-9800x3d-5080-2026-10-29.md">October 2026 benchmark</a> of Horizon v0.2.97 against Java Edition 26.3 with Sodium, Lithium, FerriteCore and ImmediatelyFast on a Ryzen 7 9800X3D with an RTX 5080. More computers on the <a href="https://playhorizon.dev/benchmarks">benchmarks page</a>.</sub>
+</p>
+
+<h2 align="center">Official SMP</h2>
+
+<p align="center">
+  Our community survival server at <code>play.playhorizon.dev</code> runs on Horizon's own Rust server.<br>
+  Everyone is welcome with Horizon or any 26.3+ client.
 </p>
 
 <h2 align="center">What you get</h2>
@@ -44,7 +52,7 @@
 
 <h2 align="center">What you need</h2>
 
-- **Your own copy of Minecraft: Java Edition.** Horizon ships no Minecraft files. It builds them from the game you bought, so install version 26.3 and start it once.
+- **Your own copy of Minecraft: Java Edition.** Horizon ships no Minecraft files. It builds them from the game you bought, so install version 26.4.1 and start it once.
 - **Windows, macOS or Linux:** Windows on x64 or ARM64, macOS 12 or later, Linux on x86-64.
 
 <h2 align="center">Made by the Horizon Team</h2>
@@ -67,13 +75,14 @@
 </p>
 
 <p align="center">
-  <a href="https://blacksmith.sh"><img src="docs/media/readme/blacksmith.png" alt="CI powered by Blacksmith" width="280"></a>
+  <sub>Sponsored by</sub><br><br>
+  <a href="https://blacksmith.sh"><img src="docs/media/readme/blacksmith.png" alt="CI powered by Blacksmith" width="280" align="middle"></a>
   &nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://coderabbit.link/horizon">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/coderabbit-dark.png">
       <source media="(prefers-color-scheme: light)" srcset="docs/media/readme/coderabbit-light.png">
-      <img src="docs/media/readme/coderabbit-light.png" alt="Code reviews by CodeRabbit" width="220">
+      <img src="docs/media/readme/coderabbit-light.png" alt="Code reviews by CodeRabbit" width="260" align="middle">
     </picture>
   </a>
 </p>

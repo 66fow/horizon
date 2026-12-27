@@ -786,7 +786,7 @@ fn block_state_component_recipes_decode_validate_and_match() {
             "minecraft:emerald"
         );
     }
-    let mut extra = zero.clone();
+    let mut extra = zero;
     extra.data_mut().set_loot_component(
         "minecraft:custom_data",
         &Some(Tag::compound([("extra", Tag::Int(1))])),
@@ -909,6 +909,38 @@ fn block_state_component_recipes_decode_validate_and_match() {
     }
 }
 
+fn assert_valid_sibling_crafts(
+    invalid: serde_json::Value,
+    items: &Items,
+    load: &LoadContext,
+    context: &horizon_world::native_load_context::LoopContext,
+) {
+    use serde_json::json;
+    let recipe = |ingredient| json!({"type":"minecraft:crafting_shapeless","ingredients":[ingredient],"result":{"id":"minecraft:diamond"}});
+    let recipes = crate::crafting::Recipes::from_sources(
+        &std::env::temp_dir(),
+        items,
+        &horizon_world::loot::PackOverlay::NONE,
+        vec![
+            ("fixture:invalid".into(), recipe(invalid)),
+            ("fixture:valid".into(), recipe(json!("minecraft:stick"))),
+        ],
+        load,
+    )
+    .unwrap();
+    assert_eq!(recipes.crafting.len(), 1);
+    assert!(
+        recipes
+            .craft(context, &[Some(ItemStack::new("minecraft:stick", 1))], 1)
+            .is_some()
+    );
+    assert!(
+        recipes
+            .craft(context, &[Some(ItemStack::new("minecraft:paper", 1))], 1)
+            .is_none()
+    );
+}
+
 #[test]
 fn weapon_recipe_rejections_preserve_siblings_and_presence_strictness() {
     use serde_json::json;
@@ -923,7 +955,6 @@ fn weapon_recipe_rejections_preserve_siblings_and_presence_strictness() {
         json!({"type":"neoforge:components","items":"minecraft:paper",
         "components":{"minecraft:weapon":payload},"strict":true})
     };
-    let recipe = |ingredient| json!({"type":"minecraft:crafting_shapeless","ingredients":[ingredient],"result":{"id":"minecraft:diamond"}});
     assert!(
         Ingredient::parse(
             &source(json!({"disable_blocking_for_seconds":-0.0})),
@@ -947,28 +978,7 @@ fn weapon_recipe_rejections_preserve_siblings_and_presence_strictness() {
         let invalid = source(payload);
         let error = components::validate_recipe_components(&invalid, &items).unwrap_err();
         assert!(error.contains("minecraft:weapon"), "{error}");
-        let recipes = crate::crafting::Recipes::from_sources(
-            &std::env::temp_dir(),
-            &items,
-            &horizon_world::loot::PackOverlay::NONE,
-            vec![
-                ("fixture:invalid".into(), recipe(invalid)),
-                ("fixture:valid".into(), recipe(json!("minecraft:stick"))),
-            ],
-            &load,
-        )
-        .unwrap();
-        assert_eq!(recipes.crafting.len(), 1);
-        assert!(
-            recipes
-                .craft(&context, &[Some(ItemStack::new("minecraft:stick", 1))], 1)
-                .is_some()
-        );
-        assert!(
-            recipes
-                .craft(&context, &[Some(ItemStack::new("minecraft:paper", 1))], 1)
-                .is_none()
-        );
+        assert_valid_sibling_crafts(invalid, &items, &load, &context);
     }
     for value in [Tag::End, Tag::Byte(0), Tag::List(vec![])] {
         let rule = IngredientRule::Components {
@@ -1129,29 +1139,7 @@ fn next_component_codecs_reject_bad_records_preserve_siblings_and_presence() {
                 panic!("expected malformed {id}: {ingredient}");
             };
             assert!(error.contains(id), "{error}");
-            let recipe = |ingredient| json!({"type":"minecraft:crafting_shapeless","ingredients":[ingredient],"result":{"id":"minecraft:diamond"}});
-            let recipes = crate::crafting::Recipes::from_sources(
-                &std::env::temp_dir(),
-                &items,
-                &horizon_world::loot::PackOverlay::NONE,
-                vec![
-                    ("fixture:invalid".into(), recipe(ingredient)),
-                    ("fixture:valid".into(), recipe(json!("minecraft:stick"))),
-                ],
-                &load,
-            )
-            .unwrap();
-            assert_eq!(recipes.crafting.len(), 1);
-            assert!(
-                recipes
-                    .craft(&context, &[Some(ItemStack::new("minecraft:stick", 1))], 1)
-                    .is_some()
-            );
-            assert!(
-                recipes
-                    .craft(&context, &[Some(ItemStack::new("minecraft:paper", 1))], 1)
-                    .is_none()
-            );
+            assert_valid_sibling_crafts(ingredient, &items, &load, &context);
         }
         for value in [
             Tag::End,
@@ -1305,7 +1293,7 @@ fn custom_model_data_recipe_decodes_ordered_lists_and_matches_without_allocating
     use serde_json::json;
     use std::sync::Arc;
 
-    let items = Items::empty();
+    let items = crate::crafting::tests::registry(&["stone", "diamond"]);
     let payload = json!({
         "floats": [16777217, -0.0, 1e40],
         "flags": [0, 0.25, -2],
@@ -1391,6 +1379,14 @@ fn custom_model_data_recipe_decodes_ordered_lists_and_matches_without_allocating
             .recipes
             .push(named(&format!("fixture:invalid_{index}"), bad));
     }
+    let error = Recipes::from_resolved(&std::env::temp_dir(), &items, &PackOverlay::NONE, &sources)
+        .err()
+        .unwrap()
+        .to_string();
+    for index in 0..7 {
+        assert!(error.contains(&format!("invalid_{index}.json")), "{error}");
+    }
+    sources.recipes.truncate(1);
     let recipes =
         Recipes::from_resolved(&std::env::temp_dir(), &items, &PackOverlay::NONE, &sources)
             .unwrap();

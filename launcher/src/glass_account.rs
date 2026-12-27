@@ -41,7 +41,15 @@ impl Launcher {
             Some(a) => (
                 Some(a.uuid.clone()),
                 a.name.clone(),
-                (Tone::Live, tr("Microsoft account · online servers too")),
+                match self.auth_status.get(&a.uuid) {
+                    Some(status)
+                        if cfg!(target_os = "macos")
+                            && status.state == account::session::State::SignInRequired =>
+                    {
+                        (Tone::Off, tr(status.label()))
+                    }
+                    _ => (Tone::Live, tr("Microsoft account · online servers too")),
+                },
             ),
             None => (
                 None,
@@ -52,11 +60,9 @@ impl Launcher {
         let head = div()
             .flex_none()
             .size(px(56.))
-            .rounded(px(14.))
-            .overflow_hidden()
             .child(
                 self.profile_heads
-                    .draw(uuid.as_deref(), 56., self.scale, &t),
+                    .draw(uuid.as_deref(), 56., 14., self.scale, &t),
             );
         let header = div().flex().items_center().gap(px(16.)).child(head).child(
             div()
@@ -124,9 +130,10 @@ impl Launcher {
         } else {
             detail.into_any_element()
         };
-        // Adding an account is the mockup's white button; signing one in again, the code and
-        // the waiting keep their own buttons.
-        let button: Option<AnyElement> = if configured && idle && self.sign_in_target.is_none() {
+        // Adding an account is the mockup's white button; signing one in again, the code,
+        // the waiting and a needed restart keep their own buttons.
+        let adds = idle && self.sign_in_target.is_none() && !self.sign_in_needs_restart();
+        let button: Option<AnyElement> = if configured && adds {
             Some(
                 keyboard(
                     div()
@@ -140,8 +147,6 @@ impl Launcher {
                         .mt(px(24.))
                         .rounded(px(radius::ROW))
                         .bg(gpui::white())
-                        // On a light plate, Microsoft's white button keeps an edge.
-                        .when(ui::light(), |d| d.border_1().border_color(ui::white(0.15)))
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.9))
                         .font_family(horizon_theme::glass::FONT)
@@ -166,8 +171,6 @@ impl Launcher {
             .flex_col()
             .rounded(px(16.))
             .bg(white(0.045))
-            .border_1()
-            .border_color(white(ui::edge::REST))
             .p(px(24.))
             .when(has_accounts, |d| {
                 d.child(rows.mx(px(-16.)).mt(px(-16.)).mb(px(16.)))

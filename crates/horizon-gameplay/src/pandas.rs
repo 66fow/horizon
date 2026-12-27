@@ -114,9 +114,9 @@ pub fn interact_panda<L: PandaLevel + ?Sized>(l: &mut L, index: usize, item: &st
         }
         panda::hold(m, item, 1, false);
     }
-    l.consume_held();
+    l.use_player_item();
     if let Some(stack) = dropped {
-        l.spawn_item(stack, at, [0.0, 0.2, 0.0], 10);
+        l.spawn_item(stack, at, [0.0, 0.2, 0.0], 10, None);
     }
     true
 }

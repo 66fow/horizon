@@ -6,7 +6,7 @@ no such state for reads `None` and writes `false`, as every handle does.
 
 ## Living flags
 
-Through `LivingRef`: the glide (`is_gliding`, `gliding_ticks`, `stop_gliding`), the sleep of a server player or a
+Through `LivingRef`: the glide (`is_gliding`, `gliding_ticks`, `start_gliding`, `stop_gliding`), the sleep of a server player or a
 villager (`is_sleeping`, `sleeping_pos`, `start_sleeping`, `stop_sleeping`, `set_sleeping_pos`, `clear_sleeping_pos`),
 the jump of the player in place (`is_jumping`, `set_is_jumping`), climbing (`is_climbing`, the same `onClimbable`
 movement uses, including the gliding exclusion for vines), the baby read (`baby`) and shield blocking
@@ -14,8 +14,10 @@ movement uses, including the gliding exclusion for vines), the baby read (`baby`
 and mobs). Server player sleep writes
 work for the integrated owner, LAN guests and dedicated-server guests in the level in place, both inside and
 outside their own turn; guests in another dimension and fake players refuse all four sleep writes without
-mutation. A suspended outer actor is unavailable during a nested turn. Glide counters and stops follow the
-same authoritative body across turns. These reads do not add client tracked-entity coverage.
+mutation. A suspended outer actor is unavailable during a nested turn. Glide counters, starts and stops follow the
+same authoritative body across turns; `LivingRef::start_gliding` (server) and `ClientHost::start_local_player_gliding`
+(client, typically from `player_tick_pre` so the tick sends `START_FALL_FLYING`) write the raw fall-flying flag
+without running `Player.tryToStartFallFlying` elytra eligibility checks. These reads do not add client tracked-entity coverage.
 
 `start_sleeping` requires a bed with an available sleep shape before changing any state (a villager also refuses an
 occupied bed). It moves the sleeper onto that shape and occupies the bed. `stop_sleeping` stands the sleeper up
@@ -24,20 +26,26 @@ beside the bed with the normal wake animation, teleport and pose sync; the usual
 occupying a bed or playing a wake animation. The next entity sync publishes the changed pose and bed to clients.
 Villagers use `start_sleeping`/`stop_sleeping`, not the raw player position setters.
 
+`EntityRef::set_sprinting(host, sprinting)` (`Entity.setSprinting`, server only) pairs with `EntityRef::is_sprinting`:
+for a player (integrated owner or guest, parked or acting), it updates the sprinting flag, the `minecraft:sprinting`
+movement speed modifier, and the guest's stored sprinting state so it survives turn boundaries; for a mob, it sets the
+shared sprinting flag (which mob movement speed reads as the same modifier) and marks it for sync. It returns `false` on
+a client, for stale handles, for kinds with no sprinting flag, and for a guest with no body yet.
+
 ## Portals and leashes
 
 `EntityRef::portal_cooldown` takes `&dyn Host` and reads the remaining portal cooldown in ticks from the
 server's portal state: a player's own (the acting player inside its turn and other players outside it), and the
-level's for mobs, items, experience orbs, boats, minecarts, primed TNT, falling blocks, arrows and the thrown items
-and fireballs a chunk saves, fireworks and tridents; an ender pearl's comes from End gateways only. Zero means no
-cooldown; `None` means a kind with no portal cooldown (armor stands, wind charges, the separately modelled dragon and
-others), a client, or a stale, parked or otherwise unavailable handle. The read does not load levels.
+level's for mobs, items, experience orbs, boats, minecarts, primed TNT, falling blocks, arrows and the other
+projectiles a chunk saves, fireworks and tridents; an ender pearl's comes from End gateways only. Zero means no
+cooldown; `None` means a kind with no portal cooldown (armor stands, the separately modelled dragon and others), a
+client, or a stale, parked or otherwise unavailable handle. The read does not load levels.
 
 `EntityRef::set_portal_cooldown` takes `&mut dyn ServerHost` and writes the value the read returns, for the kinds
 whose cooldown the level's portal walk owns: mobs, items, experience orbs, boats, minecarts, primed TNT, fireworks,
-tridents, arrows and the thrown items and fireballs a chunk saves. A positive value blocks portal entry on the next
-tick (and is refilled while the entity stands in a portal), and `0` lets it enter at once. A negative value, a
-client-side write and a stale handle are refused (`false`). The write also refuses a player, an acting guest, a
+tridents, arrows and the other projectiles a chunk saves. A positive value blocks portal entry on the next tick (and
+is refilled while the entity stands in a portal), and `0` lets it enter at once. A negative value, a client-side write
+and a stale handle are refused (`false`). The write also refuses a player, an acting guest, a
 falling block and an ender pearl by name: each keeps its cooldown in a store of its own (the player and guest portal
 states, the falling block's saved field, an End gateway traveller) that this write does not own, so a write can only
 reach them once that kind has its own owner decision.
@@ -131,6 +139,12 @@ its handle can be returned. An off-level first passenger means `None`, not a lat
 resident rider. All these reads refuse stale input handles; none loads a retained
 object into the level or exposes a handle for it.
 
+On a client, `vehicle`, `is_passenger`, `passengers`, `root_vehicle`, and
+`is_vehicle` also answer from applied `SetPassengers` packets for tracked entities
+and the local player, with passenger handles in packet order and stale, untracked,
+or cyclic links safely ignored. Ender Dragon parts resolve as live client handles
+with empty riding relationships and never become packet graph endpoints.
+
 During boat or cart destruction, mob dismount notifications run, but remaining
 riding relationships are unlinked even when a listener cancels. Each mob keeps its
 resident or off-level classification, and descendant state remains frozen.
@@ -161,3 +175,12 @@ place of its type's: a client within it is sent the mob, still capped by the cli
 nearest player within which it runs its full AI every tick under dynamic activation of brain (`[entities] dab`); with
 that setting off every mob runs its AI at any distance and the range changes nothing. `None` restores the default for
 both. A range that is not finite or is negative is refused.
+
+## Entity-type default attributes
+
+`host.entity_type_default_attribute(entity_type, attribute)` (`ItemsHost`, side both, `Metadata` access) reads an
+entity type's default value of `attribute` without spawning one (`DefaultAttributes.getSupplier(type).getValue(attribute)`).
+It returns the supplier base clamped to the attribute's range — what a fresh entity reads before any saved values or
+modifiers — including mod-declared entity rows and attribute additions. Names follow `Identifier::parse` (`zombie` and
+`:zombie` resolve in `minecraft`). It returns `None` for an unknown entity type, a type without a supplier (such as
+`minecraft:item`), an attribute the type lacks, an unknown attribute, or an invalid identifier.

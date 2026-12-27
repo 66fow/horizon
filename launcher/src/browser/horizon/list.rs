@@ -124,7 +124,12 @@ static REFRESHED: Mutex<Option<Instant>> = Mutex::new(None);
 /// The registry list for an operation on `home`: the records are refreshed from the network when the last refresh
 /// is ten minutes old, and the local snapshot is read every time.
 pub fn current(home: &Path) -> Result<Verified, String> {
-    current_in(&crate::dist::refresh, &now, home, super::FRESH)
+    current_in(
+        &|| crate::dist::refresh().map(drop),
+        &now,
+        home,
+        super::FRESH,
+    )
 }
 
 /// [`current`] by these `refresh` and `now`, refreshing when the last refresh is `fresh` old. Offline or refused,
@@ -136,7 +141,7 @@ pub(super) fn current_in(
     fresh: Duration,
 ) -> Result<Verified, String> {
     let due = {
-        let mut at = REFRESHED.lock().unwrap();
+        let mut at = REFRESHED.lock().unwrap_or_else(|e| e.into_inner());
         let due = at.is_none_or(|at| at.elapsed() >= fresh);
         if due {
             *at = Some(Instant::now());
@@ -147,7 +152,7 @@ pub(super) fn current_in(
     let list = verified(home, now);
     // Offline with nothing verified yet: the next operation tries the network again.
     if !refreshed && list.is_err() {
-        *REFRESHED.lock().unwrap() = None;
+        *REFRESHED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     list
 }

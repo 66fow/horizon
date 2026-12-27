@@ -85,7 +85,7 @@ const SHARED: [&str; 9] = [
 ];
 /// What is never copied from an instance's own game folder: logs and the CurseForge app's own
 /// files.
-const SKIPPED: [&str; 6] = [
+const SKIPPED: [&str; 7] = [
     "logs",
     "crash-reports",
     "minecraftinstance.json",
@@ -94,6 +94,7 @@ const SKIPPED: [&str; 6] = [
     "server-terrain",
     // The browser's list of what it installed (and may delete): only this launcher writes it.
     "mod-browser.json",
+    "mod-browser",
 ];
 const CURSEFORGE: &str = "the CurseForge app";
 const MODRINTH_APP: &str = "the Modrinth App";
@@ -588,38 +589,85 @@ pub fn curseforge_folders(os: Os, folders: &Folders) -> Vec<PathBuf> {
 /// logs, and only what an instance holds from a folder shared with the launcher. Nothing in
 /// the other launcher's folder changes.
 pub fn copy_game(found: &Found, to: &Path) -> std::io::Result<()> {
+    // An interrupted browser install may have moved a pack out of its
+    // folder into its journal: copying now would silently omit it, and the
+    // copy could never recover it (the journal is excluded). A journal
+    // whose manifest is already published has committed, so its files are
+    // in place and safe to copy.
+    if found
+        .game
+        .join("mod-browser/pending/mod-browser.json")
+        .try_exists()
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::i18n::trf(
+                "{path} has an unfinished mod install: open that instance in Horizon once so it recovers, then import it again.",
+                &[("path", &found.game.display().to_string())],
+            ),
+        ));
+    }
     fs::create_dir_all(to)?;
-    let Ok(entries) = fs::read_dir(&found.game) else {
-        return Ok(());
+    let entries = match fs::read_dir(&found.game) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
     let target = fs::canonicalize(to)?;
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        let saves = named(&entry, "saves")?;
         let wanted = if found.shared {
-            SHARED.contains(&name.as_ref())
+            saves || SHARED.contains(&name.as_ref())
         } else {
             !SKIPPED.contains(&name.as_ref())
         };
         if !wanted {
             continue;
         }
+        let path = entry.path();
         copy_entry(
-            &entry.path(),
+            &path,
             &to.join(name.as_ref()),
             entry.file_type()?,
             &target,
+            saves.then_some(path.as_path()),
         )?;
     }
     Ok(())
+}
+
+/// A case-insensitive volume can list `saves` as `Saves`. On a case-sensitive
+/// volume both may exist, so check that the lookup finds this very entry.
+fn named(entry: &fs::DirEntry, name: &str) -> std::io::Result<bool> {
+    let actual = entry.file_name();
+    if actual == name {
+        return Ok(true);
+    }
+    if !actual.eq_ignore_ascii_case(std::ffi::OsStr::new(name)) || entry.file_type()?.is_symlink() {
+        return Ok(false);
+    }
+    let path = entry.path();
+    match same_file::is_same_file(&path, path.with_file_name(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        result => result,
+    }
 }
 
 /// Copies one file or folder of another launcher's instance. A link is left out: the folder may
 /// come from an archive, and a link in it could carry a file of the player's from elsewhere
 /// into the new instance (and from there into an export). A folder holding `target`, the new
 /// instance's folder, is left out too: copying it would copy what it copies, without end.
-fn copy_entry(from: &Path, to: &Path, kind: fs::FileType, target: &Path) -> std::io::Result<()> {
+fn copy_entry(
+    from: &Path,
+    to: &Path,
+    kind: fs::FileType,
+    target: &Path,
+    saves: Option<&Path>,
+) -> std::io::Result<()> {
     if kind.is_symlink() {
         return Ok(());
     }
@@ -627,14 +675,25 @@ fn copy_entry(from: &Path, to: &Path, kind: fs::FileType, target: &Path) -> std:
         if fs::canonicalize(from).is_ok_and(|from| target.starts_with(from)) {
             return Ok(());
         }
+        let world = saves.is_some_and(|dir| from.parent() == Some(dir));
+        let _lock = if world {
+            crate::worlds::lock_existing_world(from)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", from.display())))?
+        } else {
+            None
+        };
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
+            if world && named(&entry, crate::worlds::LOCK)? {
+                continue;
+            }
             copy_entry(
                 &entry.path(),
                 &to.join(entry.file_name()),
                 entry.file_type()?,
                 target,
+                saves,
             )?;
         }
     } else {
@@ -666,11 +725,11 @@ pub fn import(found: &Found, name: &str, minecraft: Option<&str>) -> Result<Inst
     let version = versions.find(minecraft)?.id.clone();
     let instance = instances::create_java(name, &version)?;
     if let Err(e) = copy_game(found, &instance.home) {
-        let _ = instances::delete(&instance.id);
+        let _ = instances::delete_id_with_selection(&instance.id);
         return Err(format!("Could not copy {}: {e}", found.game.display()));
     }
     match loader(found) {
-        Some(l) => instances::edit(&instance.id, |m| {
+        Some(l) => instances::edit_id(&instance.id, |m| {
             m.java.get_or_insert_with(Default::default).loader = Some(l)
         }),
         None => Ok(instance),

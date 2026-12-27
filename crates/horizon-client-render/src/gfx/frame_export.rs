@@ -1,7 +1,7 @@
 //! An offscreen capture queues copies in submission order. The GPU and writer
 //! can each hold a few frames while the render thread prepares the next one.
 
-use super::{GpuChecks, Renderer, Result, copy_frame_into, drawable_size, padded_row};
+use super::{GpuChecks, Renderer, Result, copy_frame_into, drawable_size, gpu_wait, padded_row};
 use std::{
     io,
     sync::{
@@ -29,7 +29,7 @@ pub struct ExportFrame {
 struct Copy {
     index: u32,
     buffer: wgpu::Buffer,
-    submission: wgpu::SubmissionIndex,
+    submission: Option<wgpu::SubmissionIndex>,
     bgra: bool,
 }
 
@@ -90,16 +90,31 @@ impl Readbacks {
                     slice.map_async(wgpu::MapMode::Read, move |status| {
                         let _ = mapped.try_send(status);
                     });
-                    device
-                        .poll(wgpu::PollType::Wait {
-                            submission_index: Some(copy.submission),
-                            timeout: Some(Duration::from_secs(10)),
-                        })
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                    result
-                        .recv_timeout(Duration::from_secs(10))
-                        .map_err(|e| io::Error::other(e.to_string()))?
-                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    // A cancelled export must join before the device or driver tears
+                    // down. Bound the wait between checks even on non-GL backends.
+                    let limit = Duration::from_secs(10);
+                    gpu_wait::in_slices(limit, |slice| {
+                        if control.load(Ordering::Acquire) == ABORTED {
+                            return Ok(());
+                        }
+                        gpu_wait::wait(&device, copy.submission.clone(), Some(slice))
+                    })
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                    let started = Instant::now();
+                    loop {
+                        if control.load(Ordering::Acquire) == ABORTED {
+                            return Ok(());
+                        }
+                        match result.recv_timeout(Duration::from_millis(100)) {
+                            Ok(status) => {
+                                status.map_err(io::Error::other)?;
+                                break;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                                if started.elapsed() < limit => {}
+                            Err(error) => return Err(io::Error::other(error)),
+                        }
+                    }
                     let mut rgb = recycled.try_recv().unwrap_or_default();
                     {
                         let mapped = slice
@@ -193,7 +208,7 @@ impl Readbacks {
         Ok(())
     }
 
-    pub(super) fn submitted(&mut self, submission: wgpu::SubmissionIndex) -> Result<()> {
+    pub(super) fn submitted(&mut self, submission: Option<wgpu::SubmissionIndex>) -> Result<()> {
         let (index, buffer) = self.armed.take().expect("submitted export copy");
         self.copies.as_ref().unwrap().send(Copy {
             index,
@@ -233,9 +248,19 @@ impl Readbacks {
     fn abort(&mut self) {
         self.state.store(ABORTED, Ordering::Release);
         self.begin_finish();
-        // A mapped copy may still be waiting on the device. Its worker owns
-        // everything it needs until the wait returns.
-        self.worker.take();
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        // Give the worker two poll slices to release the device before driver
+        // shutdown. A driver stuck inside a call must not hang the game thread.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !worker.is_finished() {
+            if Instant::now() >= deadline {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = worker.join();
     }
 }
 
@@ -497,10 +522,9 @@ mod tests {
     #[ignore = "daily"]
     fn a_connected_non_draining_receiver_never_blocks_arming_or_teardown() {
         let _gpu = super::super::test_gpu::lock();
-        let Some(adapter) = super::super::test_gpu::adapter() else {
+        let Some((_, device, queue)) = super::super::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) = super::super::test_gpu::device(&adapter);
         let (sender, receiver) = sync_channel(0);
         let mut readbacks = Readbacks::new(
             &device,
@@ -522,27 +546,20 @@ mod tests {
         assert!(!readbacks.is_finished());
         readbacks.abort();
         assert!(now.elapsed() < Duration::from_secs(5));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match receiver.try_recv() {
-                Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) if Instant::now() < deadline => thread::yield_now(),
-                frame => panic!(
-                    "expected the aborted worker to disconnect, got {}",
-                    frame.is_ok()
-                ),
-            }
-        }
+        // A detached worker still owns the sender until its next cancellation check.
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 
     #[test]
     #[ignore = "daily"]
     fn graceful_drain_times_out_on_a_connected_non_draining_receiver() {
         let _gpu = super::super::test_gpu::lock();
-        let Some(adapter) = super::super::test_gpu::adapter() else {
+        let Some((_, device, queue)) = super::super::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) = super::super::test_gpu::device(&adapter);
         let (out, receiver) = sync_channel(0);
         let mut readbacks =
             Readbacks::new(&device, [16, 16], [16, 16], out, Duration::from_millis(50)).unwrap();
@@ -565,10 +582,9 @@ mod tests {
     #[ignore = "daily"]
     fn graceful_drain_keeps_every_frame_for_a_slow_receiver() {
         let _gpu = super::super::test_gpu::lock();
-        let Some(adapter) = super::super::test_gpu::adapter() else {
+        let Some((_, device, queue)) = super::super::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) = super::super::test_gpu::device(&adapter);
         let size = [16, 16];
         let (out, frames) = sync_channel(1);
         let mut readbacks =
@@ -615,10 +631,9 @@ mod tests {
     fn settling_iterations_preserve_the_taa_sequence() {
         use glam::{DVec3, Mat4};
         let _gpu = super::super::test_gpu::lock();
-        let Some(adapter) = super::super::test_gpu::adapter() else {
+        let Some((_, device, _)) = super::super::test_gpu::optional_device() else {
             return;
         };
-        let (device, _) = super::super::test_gpu::device(&adapter);
         let (out, _frames) = sync_channel(1);
         let mut readbacks =
             Readbacks::new(&device, [16, 16], [16, 16], out, FRAME_EXPORT_STALL_TIMEOUT).unwrap();
@@ -631,12 +646,12 @@ mod tests {
             for index in 0..3 {
                 for _ in 0..settling_frames {
                     if Readbacks::draw_allowed(Some(&readbacks)) {
-                        post.jitter(window, true, false, Mat4::IDENTITY, DVec3::ZERO);
+                        post.jitter(window, true, false, Mat4::IDENTITY, DVec3::ZERO, None);
                     }
                 }
                 assert!(readbacks.try_arm(index).unwrap());
                 assert!(Readbacks::draw_allowed(Some(&readbacks)));
-                matrices.push(post.jitter(window, true, false, Mat4::IDENTITY, DVec3::ZERO));
+                matrices.push(post.jitter(window, true, false, Mat4::IDENTITY, DVec3::ZERO, None));
                 readbacks.reserved = readbacks.armed.take().map(|(_, buffer)| buffer);
             }
             matrices
@@ -651,10 +666,9 @@ mod tests {
     #[ignore = "daily"]
     fn portrait_readbacks_keep_frame_order_rows_and_rgb_channels() {
         let _gpu = super::super::test_gpu::lock();
-        let Some(adapter) = super::super::test_gpu::adapter() else {
+        let Some((_, device, queue)) = super::super::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) = super::super::test_gpu::device(&adapter);
         let [width, height] = [1080, 1920];
         assert_eq!(padded_row(width), 4352);
         let colors: [[u8; 3]; 7] = [
@@ -680,6 +694,7 @@ mod tests {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let (out, frames) = sync_channel(1);
             let mut readbacks = Readbacks::new(

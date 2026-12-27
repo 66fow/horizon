@@ -5,14 +5,142 @@ use horizon_world::registry::BlockRegistry;
 use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf};
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
-fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
+fn render_assets(catalog: crate::models::StateModels) -> RenderAssets {
+    RenderAssets {
+        sprite_size: 1,
+        sprite_minimum_size: 1,
+        pixels: SpritePixels::new(vec![255; 4]),
+        oversized_pixels: Default::default(),
+        texture_layers: 1,
+        model_catalog: catalog,
+        model_library: Err("unused synthetic item models".into()),
+        model_placements: vec![],
+        model_gallery: vec![],
+        animations: vec![],
+        sprite_layers: BTreeMap::new(),
+        missing_sprites: Default::default(),
+        emissive: vec![],
+        translucent_layers: vec![false],
+        sprite_mips: vec![],
+        pbr_normals: vec![],
+        pbr_specular: vec![],
+        pbr_size: 1,
+        connected: Default::default(),
+        fusion: Default::default(),
+        better_grass: None,
+        lightmaps: None,
+        mod_animations: Default::default(),
+        mod_pipelines: Default::default(),
+        generation: 1,
+    }
+}
+
+fn write_json(root: &std::path::Path, name: &str, value: serde_json::Value) {
+    let file = root.join(name);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, value.to_string()).unwrap();
+}
+
+fn write_mesh_assets(root: &std::path::Path) {
+    let encode = |file: PathBuf| {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut encoder = png::Encoder::new(std::fs::File::create(file).unwrap(), 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[200, 180, 160, 255])
+            .unwrap();
+    };
+    encode(root.join("assets/fixture/textures/block/shared.png"));
+    for name in ["grass", "foliage", "dry_foliage"] {
+        encode(root.join(format!("assets/minecraft/textures/colormap/{name}.png")));
+    }
+    write_json(
+        root,
+        "data/minecraft/worldgen/biome/plains.json",
+        json!({"temperature": 0.5, "downfall": 0.5, "effects": {"water_color": 4159204}}),
+    );
+}
+
+fn load_biomes(root: &std::path::Path) -> Biomes {
+    Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
+        root.to_path_buf(),
+    ))
+    .unwrap()
+}
+
+fn air_info() -> Info {
+    Info {
+        solid: false,
+        full: false,
+        permeable: true,
+        shade: 1.0,
+        emission: 0,
+        tier: 0,
+        emissive: false,
+        fluid: FluidState::EMPTY,
+        model: false,
+        block_entity: false,
+        tints: [Tint::None; 2],
+        tint_count: 0,
+        colormap: None,
+        offset: None,
+        legacy_solid: false,
+        overlay: false,
+        leaves: false,
+        pane: false,
+        opaque_cube: false,
+        blocks_flow: false,
+        ice: false,
+        opaque_ice: false,
+        small_plant: false,
+        roots: false,
+        sturdy: 0,
+        face: [0; 6],
+        cover: [0.0; 6],
+    }
+}
+
+fn make_tables(info: Vec<Info>, with_ao_table: bool) -> MeshTables {
+    MeshTables {
+        solid: info.iter().map(|i| i.solid).collect(),
+        full_faces: info
+            .iter()
+            .map(|i| (0..6).fold(0, |bits, d| bits | u8::from(i.face[d] == 1) << d))
+            .collect(),
+        ao_info: if with_ao_table {
+            lighting::AoInfo::build_table(&info)
+        } else {
+            Vec::new()
+        },
+        state_flags: StateFlags::build_table(&info),
+        info: info.into(),
+        visibility: FaceVisibility::empty(),
+        water_still: 0,
+        water_flow: 0,
+        water_overlay: 0,
+        lava_still: 0,
+        lava_flow: 0,
+        animated_layers: vec![false],
+        colormaps: Vec::new(),
+        water_colormap: None,
+        mod_fluids: vec![],
+        mod_tints: Default::default(),
+        section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
+    }
+}
+
+pub(crate) fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
     let path = std::env::temp_dir().join(format!(
         "terrain-source-{}-{}",
         std::process::id(),
@@ -22,11 +150,6 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
             .as_nanos()
     ));
     std::fs::create_dir_all(&path).unwrap();
-    let write = |name: &str, value: serde_json::Value| {
-        let file = path.join(name);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, value.to_string()).unwrap();
-    };
     let registry = json!({"defaults":{"minecraft:air":0,"fixture:signal":1},"states":[
         ["air",true,false,"", "minecraft:air"],
         ["signal",false,false,"",{"id":"fixture:signal","properties":{"active":"false","waterlogged":"false"}}],
@@ -35,7 +158,8 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
     let registry = Box::leak(Box::new(
         BlockRegistry::from_facts_json(registry.to_string().as_bytes()).unwrap(),
     ));
-    write(
+    write_json(
+        &path,
         "assets/fixture/blockstates/signal.json",
         json!({"multipart":[
             {"apply":{"model":"fixture:block/low"}}, {"apply":{"model":"fixture:block/extended"}}
@@ -45,7 +169,8 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         ("low", [0, 4, 0], [8, 4, 8]),
         ("extended", [20, 12, 0], [28, 12, 8]),
     ] {
-        write(
+        write_json(
+            &path,
             &format!("assets/fixture/models/block/{name}.json"),
             json!({
                 "textures":{"all":"fixture:block/shared"},
@@ -83,30 +208,7 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         &facts,
     )
     .unwrap();
-    let render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -117,33 +219,7 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         material_states: [BlockStateId(0); 6],
         blocks_fluid_flow: Default::default(),
     };
-    let air = Info {
-        solid: false,
-        full: false,
-        permeable: true,
-        shade: 1.0,
-        emission: 0,
-        tier: 0,
-        emissive: false,
-        fluid: FluidState::EMPTY,
-        model: false,
-        block_entity: false,
-        tints: [Tint::None; 2],
-        tint_count: 0,
-        colormap: None,
-        offset: None,
-        legacy_solid: false,
-        overlay: false,
-        leaves: false,
-        pane: false,
-        opaque_cube: false,
-        blocks_flow: false,
-        ice: false,
-        opaque_ice: false,
-        sturdy: 0,
-        face: [0; 6],
-        cover: [0.0; 6],
-    };
+    let air = air_info();
     let info = vec![
         air,
         Info { model: true, ..air },
@@ -157,7 +233,7 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
     let ao_info = lighting::AoInfo::build_table(&info);
     let state_flags = StateFlags::build_table(&info);
     let tables = MeshTables {
-        info,
+        info: info.into(),
         solid: vec![false; 3],
         full_faces: vec![0; 3],
         ao_info,
@@ -174,20 +250,19 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         mod_fluids: vec![],
         mod_tints: Default::default(),
         section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
     };
     let maps = path.join("assets/minecraft/textures/colormap");
     std::fs::create_dir_all(&maps).unwrap();
     for name in ["grass", "foliage", "dry_foliage"] {
         encode(maps.join(format!("{name}.png")));
     }
-    write(
+    write_json(
+        &path,
         "data/minecraft/worldgen/biome/plains.json",
         json!({"temperature":0.5,"downfall":0.5,"effects":{"water_color":4159204}}),
     );
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        path.clone(),
-    ))
-    .unwrap();
+    let biomes = load_biomes(&path);
     (Scratch(path), assets, render, tables, biomes)
 }
 
@@ -244,7 +319,14 @@ fn a_dispatched_mesh_keeps_streaming_busy_until_its_result_is_adopted() {
     let mut world = World::new(BlockStateId(0), 0);
     for z in -1..=1 {
         for x in -1..=1 {
-            streaming.insert_remote(&mut world, Chunk::empty(x, z));
+            // The centre section holds a block: an all-air section resolves
+            // inline on the update thread and never dispatches a job
+            // (#17408), so it cannot keep the streamer busy this way.
+            let mut chunk = Chunk::empty(x, z);
+            if (x, z) == (0, 0) {
+                chunk.set(0, -64, 0, 1);
+            }
+            streaming.insert_remote(&mut world, chunk);
         }
     }
     world.dirty_sections.clear();
@@ -280,6 +362,7 @@ fn terrain_source_cpu_multipart_and_waterlogged_faces_keep_their_owner() {
     let mut mesher = Mesher {
         hidden_states: &[],
         part_tables: Default::default(),
+        model_data: &[],
         nether_shading: false,
         shader_pack_lighting: false,
         separate_ao: false,
@@ -402,11 +485,6 @@ fn terrain_source_cpu_partial_metadata_never_inherits_a_previous_face() {
 #[test]
 fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte() {
     let dir = tempfile::tempdir().unwrap();
-    let write = |name: &str, value: serde_json::Value| {
-        let file = dir.path().join(name);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, value.to_string()).unwrap();
-    };
     let registry = json!({
         "defaults": {
             "minecraft:air": 0,
@@ -442,16 +520,23 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
             }
         }]
     });
-    write(
+    write_json(
+        dir.path(),
         "assets/fixture/models/block/cube.json",
         full_culled_model.clone(),
     );
-    write(
+    write_json(
+        dir.path(),
         "assets/fixture/models/block/culled_part.json",
         full_culled_model.clone(),
     );
-    write("assets/fixture/models/block/glow.json", full_culled_model);
-    write(
+    write_json(
+        dir.path(),
+        "assets/fixture/models/block/glow.json",
+        full_culled_model,
+    );
+    write_json(
+        dir.path(),
         "assets/fixture/models/block/multi_culled.json",
         json!({
             "textures": {"all": "fixture:block/shared"},
@@ -464,7 +549,8 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
             }]
         }),
     );
-    write(
+    write_json(
+        dir.path(),
         "assets/fixture/models/block/multi_inner.json",
         json!({
             "textures": {"all": "fixture:block/shared"},
@@ -475,12 +561,14 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         }),
     );
     for name in ["cube", "culled_part", "glow"] {
-        write(
+        write_json(
+            dir.path(),
             &format!("assets/fixture/blockstates/{name}.json"),
             json!({"variants": {"": {"model": format!("fixture:block/{name}")}}}),
         );
     }
-    write(
+    write_json(
+        dir.path(),
         "assets/fixture/blockstates/multi.json",
         json!({"multipart": [
             {"apply": {"model": "fixture:block/multi_culled"}},
@@ -488,28 +576,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         ]}),
     );
 
-    let encode = |file: PathBuf| {
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let mut encoder = png::Encoder::new(std::fs::File::create(file).unwrap(), 1, 1);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&[200, 180, 160, 255])
-            .unwrap();
-    };
-    encode(dir.path().join("assets/fixture/textures/block/shared.png"));
-    for name in ["grass", "foliage", "dry_foliage"] {
-        encode(
-            dir.path()
-                .join(format!("assets/minecraft/textures/colormap/{name}.png")),
-        );
-    }
-    write(
-        "data/minecraft/worldgen/biome/plains.json",
-        json!({"temperature": 0.5, "downfall": 0.5, "effects": {"water_color": 4159204}}),
-    );
+    write_mesh_assets(dir.path());
 
     let facts = BTreeMap::from([
         ("fixture:cube".into(), json!({"schema": {}, "states": [{}]})),
@@ -537,30 +604,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         &facts,
     )
     .unwrap();
-    let render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -573,64 +617,9 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         material_states: [BlockStateId(0); 6],
         blocks_fluid_flow: Default::default(),
     };
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        dir.path().to_path_buf(),
-    ))
-    .unwrap();
+    let biomes = load_biomes(dir.path());
 
-    let air = Info {
-        solid: false,
-        full: false,
-        permeable: true,
-        shade: 1.0,
-        emission: 0,
-        tier: 0,
-        emissive: false,
-        fluid: FluidState::EMPTY,
-        model: false,
-        block_entity: false,
-        tints: [Tint::None; 2],
-        tint_count: 0,
-        colormap: None,
-        offset: None,
-        legacy_solid: false,
-        overlay: false,
-        leaves: false,
-        pane: false,
-        opaque_cube: false,
-        blocks_flow: false,
-        ice: false,
-        opaque_ice: false,
-        sturdy: 0,
-        face: [0; 6],
-        cover: [0.0; 6],
-    };
-    let make_tables = |info: Vec<Info>, with_ao_table: bool| MeshTables {
-        solid: info.iter().map(|i| i.solid).collect(),
-        full_faces: info
-            .iter()
-            .map(|i| (0..6).fold(0, |bits, d| bits | u8::from(i.face[d] == 1) << d))
-            .collect(),
-        ao_info: if with_ao_table {
-            lighting::AoInfo::build_table(&info)
-        } else {
-            Vec::new()
-        },
-        state_flags: StateFlags::build_table(&info),
-        info,
-        visibility: FaceVisibility::empty(),
-        water_still: 0,
-        water_flow: 0,
-        water_overlay: 0,
-        lava_still: 0,
-        lava_flow: 0,
-        animated_layers: vec![false],
-        colormaps: Vec::new(),
-        water_colormap: None,
-        mod_fluids: vec![],
-        mod_tints: Default::default(),
-        section_geometry: std::sync::Arc::new([]),
-    };
+    let air = air_info();
     let base_info = vec![
         air,
         Info {
@@ -710,7 +699,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         let block = ((idx * 5 + 1) % 16) as u8;
         *cell = (sky << 4) | block;
     }
-    std::sync::Arc::make_mut(&mut chunk.sections[0]).light = crate::chunk::Light::Full(light);
+    std::sync::Arc::make_mut(&mut chunk.sections[0]).light = crate::chunk::Light::full(&light);
 
     let region = [
         [None, None, None],
@@ -721,6 +710,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         let mut mesher = Mesher {
             hidden_states: &[],
             part_tables: Default::default(),
+            model_data: &[],
             nether_shading: false,
             shader_pack_lighting: false,
             separate_ao,
@@ -809,11 +799,6 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
 #[test]
 fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
     let dir = tempfile::tempdir().unwrap();
-    let write = |name: &str, value: serde_json::Value| {
-        let file = dir.path().join(name);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, value.to_string()).unwrap();
-    };
     let registry = json!({
         "defaults": {
             "minecraft:air": 0,
@@ -830,7 +815,8 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         BlockRegistry::from_facts_json(registry.to_string().as_bytes()).unwrap(),
     ));
 
-    write(
+    write_json(
+        dir.path(),
         "assets/fixture/models/block/cube.json",
         json!({
             "textures": {"all": "fixture:block/shared"},
@@ -847,7 +833,8 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
             }]
         }),
     );
-    write(
+    write_json(
+        dir.path(),
         "assets/fixture/models/block/panel.json",
         json!({
             "textures": {"all": "fixture:block/shared"},
@@ -860,34 +847,14 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         }),
     );
     for name in ["cube", "panel"] {
-        write(
+        write_json(
+            dir.path(),
             &format!("assets/fixture/blockstates/{name}.json"),
             json!({"variants": {"": {"model": format!("fixture:block/{name}")}}}),
         );
     }
 
-    let encode = |file: PathBuf| {
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let mut encoder = png::Encoder::new(std::fs::File::create(file).unwrap(), 1, 1);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&[200, 180, 160, 255])
-            .unwrap();
-    };
-    encode(dir.path().join("assets/fixture/textures/block/shared.png"));
-    for name in ["grass", "foliage", "dry_foliage"] {
-        encode(
-            dir.path()
-                .join(format!("assets/minecraft/textures/colormap/{name}.png")),
-        );
-    }
-    write(
-        "data/minecraft/worldgen/biome/plains.json",
-        json!({"temperature": 0.5, "downfall": 0.5, "effects": {"water_color": 4159204}}),
-    );
+    write_mesh_assets(dir.path());
 
     let facts = BTreeMap::from([
         ("fixture:cube".into(), json!({"schema": {}, "states": [{}]})),
@@ -905,30 +872,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         &facts,
     )
     .unwrap();
-    let mut render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let mut render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -939,38 +883,9 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         material_states: [BlockStateId(0); 6],
         blocks_fluid_flow: Default::default(),
     };
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        dir.path().to_path_buf(),
-    ))
-    .unwrap();
+    let biomes = load_biomes(dir.path());
 
-    let air = Info {
-        solid: false,
-        full: false,
-        permeable: true,
-        shade: 1.0,
-        emission: 0,
-        tier: 0,
-        emissive: false,
-        fluid: FluidState::EMPTY,
-        model: false,
-        block_entity: false,
-        tints: [Tint::None; 2],
-        tint_count: 0,
-        colormap: None,
-        offset: None,
-        legacy_solid: false,
-        overlay: false,
-        leaves: false,
-        pane: false,
-        opaque_cube: false,
-        blocks_flow: false,
-        ice: false,
-        opaque_ice: false,
-        sturdy: 0,
-        face: [0; 6],
-        cover: [0.0; 6],
-    };
+    let air = air_info();
     let info = vec![
         air,
         Info {
@@ -992,28 +907,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
             ..air
         },
     ];
-    let tables = MeshTables {
-        solid: info.iter().map(|i| i.solid).collect(),
-        full_faces: info
-            .iter()
-            .map(|i| (0..6).fold(0, |bits, d| bits | u8::from(i.face[d] == 1) << d))
-            .collect(),
-        ao_info: lighting::AoInfo::build_table(&info),
-        state_flags: StateFlags::build_table(&info),
-        info,
-        visibility: FaceVisibility::empty(),
-        water_still: 0,
-        water_flow: 0,
-        water_overlay: 0,
-        lava_still: 0,
-        lava_flow: 0,
-        animated_layers: vec![false],
-        colormaps: Vec::new(),
-        water_colormap: None,
-        mod_fluids: vec![],
-        mod_tints: Default::default(),
-        section_geometry: std::sync::Arc::new([]),
-    };
+    let tables = make_tables(info, true);
 
     let mut chunk = Chunk::with_layout(0, 0, crate::chunk::ColumnLayout::new(0, 16).unwrap());
     // Place the non-solid panel at (8, 4, 8) with an opaque cube directly to its North (z - 1)
@@ -1031,6 +925,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         let mut mesher = Mesher {
             hidden_states: &[],
             part_tables: Default::default(),
+            model_data: &[],
             nether_shading: false,
             shader_pack_lighting: false,
             separate_ao: false,
@@ -1111,11 +1006,6 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
 #[test]
 fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
     let dir = tempfile::tempdir().unwrap();
-    let write = |rel: &str, value: serde_json::Value| {
-        let full = dir.path().join(rel);
-        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-        std::fs::write(full, value.to_string()).unwrap();
-    };
     let registry = json!({
         "defaults": {
             "minecraft:air": 0,
@@ -1138,7 +1028,8 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         BlockRegistry::from_facts_json(registry.to_string().as_bytes()).unwrap(),
     ));
 
-    write(
+    write_json(
+        dir.path(),
         "assets/fixture/models/block/cube.json",
         json!({
             "textures": {"all": "fixture:block/shared"},
@@ -1157,34 +1048,14 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
     );
     let names = ["solid", "be", "lamp", "be_lamp", "leaf"];
     for name in names {
-        write(
+        write_json(
+            dir.path(),
             &format!("assets/fixture/blockstates/{name}.json"),
             json!({"variants": {"": {"model": "fixture:block/cube"}}}),
         );
     }
 
-    let encode = |file: PathBuf| {
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let mut encoder = png::Encoder::new(std::fs::File::create(file).unwrap(), 1, 1);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&[200, 180, 160, 255])
-            .unwrap();
-    };
-    encode(dir.path().join("assets/fixture/textures/block/shared.png"));
-    for name in ["grass", "foliage", "dry_foliage"] {
-        encode(
-            dir.path()
-                .join(format!("assets/minecraft/textures/colormap/{name}.png")),
-        );
-    }
-    write(
-        "data/minecraft/worldgen/biome/plains.json",
-        json!({"temperature": 0.5, "downfall": 0.5, "effects": {"water_color": 4159204}}),
-    );
+    write_mesh_assets(dir.path());
 
     let full_names = [
         "fixture:solid",
@@ -1206,30 +1077,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         &facts,
     )
     .unwrap();
-    let render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -1243,38 +1091,9 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         material_states: [BlockStateId(0); 6],
         blocks_fluid_flow: Default::default(),
     };
-    let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
-        dir.path().to_path_buf(),
-    ))
-    .unwrap();
+    let biomes = load_biomes(dir.path());
 
-    let air = Info {
-        solid: false,
-        full: false,
-        permeable: true,
-        shade: 1.0,
-        emission: 0,
-        tier: 0,
-        emissive: false,
-        fluid: FluidState::EMPTY,
-        model: false,
-        block_entity: false,
-        tints: [Tint::None; 2],
-        tint_count: 0,
-        colormap: None,
-        offset: None,
-        legacy_solid: false,
-        overlay: false,
-        leaves: false,
-        pane: false,
-        opaque_cube: false,
-        blocks_flow: false,
-        ice: false,
-        opaque_ice: false,
-        sturdy: 0,
-        face: [0; 6],
-        cover: [0.0; 6],
-    };
+    let air = air_info();
     let solid_base = Info {
         solid: true,
         full: true,
@@ -1312,28 +1131,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
             ..air
         },
     ];
-    let tables = MeshTables {
-        solid: info.iter().map(|i| i.solid).collect(),
-        full_faces: info
-            .iter()
-            .map(|i| (0..6).fold(0, |bits, d| bits | u8::from(i.face[d] == 1) << d))
-            .collect(),
-        ao_info: lighting::AoInfo::build_table(&info),
-        state_flags: StateFlags::build_table(&info),
-        info,
-        visibility: FaceVisibility::empty(),
-        water_still: 0,
-        water_flow: 0,
-        water_overlay: 0,
-        lava_still: 0,
-        lava_flow: 0,
-        animated_layers: vec![false],
-        colormaps: Vec::new(),
-        water_colormap: None,
-        mod_fluids: vec![],
-        mod_tints: Default::default(),
-        section_geometry: std::sync::Arc::new([]),
-    };
+    let tables = make_tables(info, true);
 
     let layout = crate::chunk::ColumnLayout::new(0, 48).unwrap();
     let solid_chunk = || {
@@ -1356,6 +1154,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
     let make_mesher = |hidden_states: &'static [bool], leaf_culling: LeafCullingMode| Mesher {
         hidden_states,
         part_tables: Default::default(),
+        model_data: &[],
         nether_shading: false,
         shader_pack_lighting: false,
         separate_ao: false,

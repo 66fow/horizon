@@ -4,6 +4,7 @@ use super::tests::{TestLevel, fixture};
 use super::*;
 
 #[test]
+#[ignore = "daily"]
 fn a_soils_answer_comes_before_the_plants_may_place_on() {
     use std::cell::RefCell;
 
@@ -69,7 +70,7 @@ fn a_soils_answer_comes_before_the_plants_may_place_on() {
             }
         }
     }
-    let Some(f) = fixture() else { return };
+    let f = fixture();
     let b = &f.behaviours;
     let state = |name: &str| f.registry.default_state(name).unwrap();
     let (dandelion, stone, grass, cobblestone) = (
@@ -95,9 +96,11 @@ fn a_soils_answer_comes_before_the_plants_may_place_on() {
             face: Direction::Up,
             hit: horizon_core::geometry::Vec3::new(1.5, 2.0, 1.5),
             inside: false,
-            yaw: 0.0,
-            pitch: 0.0,
-            sneaking: false,
+            source: PlacementSource::Player {
+                yaw: 0.0,
+                pitch: 0.0,
+                sneaking: false,
+            },
             item: "minecraft:dandelion".into(),
             can_use_game_master_blocks: false,
         };
@@ -167,15 +170,10 @@ fn a_soils_answer_comes_before_the_plants_may_place_on() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn declared_growing_plant_pairs_survive_and_pop_in_both_directions() {
-    let Some(f) = fixture() else { return };
-    let root = std::env::var_os("HORIZON_RESOURCES")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.local/horizon-client")
-                .join(horizon_core::VANILLA_VERSION)
-        });
+    let f = fixture();
+    let root = crate::test_prepared::mandatory_prepared_root("block-behaviours.json");
     let mut b = Behaviours::load(&f.registry, &root).expect("behaviours");
     let id = |name: &str| b.block(f.registry.default_state(name).expect(name));
     let stone = f.registry.default_state("minecraft:stone").unwrap();
@@ -230,6 +228,13 @@ fn declared_growing_plant_pairs_survive_and_pop_in_both_directions() {
         assert!(b.can_survive(&mut level, &mut ticks, body_pos, body_state));
 
         b.set_block(&mut level, &mut ticks, support_pos, air, flags::UPDATE_ALL);
+        // `GrowingPlantBlock.tick`: the head pops a tick later, and its body a tick after it.
+        for _ in 0..2 {
+            level.time += 1;
+            ticks.begin_handling_tick();
+            b.tick_scheduled(&mut level, &mut ticks);
+            ticks.end_handling_tick();
+        }
         assert_eq!(
             level.block_state(head_pos),
             air,

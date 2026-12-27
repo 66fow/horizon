@@ -306,9 +306,24 @@ pub fn parse_env(text: &str) -> Result<BTreeMap<String, String>, String> {
 /// The variables as [`parse_env`] reads them back.
 pub fn env_line(env: &BTreeMap<String, String>) -> String {
     env.iter()
-        .map(|(k, v)| match v.is_empty() || v.contains(needs_quotes) {
-            true => format!("{k}=\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")),
-            false => format!("{k}={v}"),
+        .map(|(k, v)| {
+            if v.is_empty() || v.contains(needs_quotes) {
+                // Single quotes keep backslashes literal (and a trailing one
+                // safe); double quotes, escaping only the quote itself, when
+                // the value holds a single quote — with any trailing
+                // backslash run emitted outside the quotes, where it cannot
+                // escape the closing one. `parse_env` reads both back
+                // exactly (see `split_args`).
+                if v.contains('\'') {
+                    let run = v.len() - v.trim_end_matches('\\').len();
+                    let (core, tail) = v.split_at(v.len() - run);
+                    format!("{k}=\"{}\"{tail}", core.replace('"', "\\\""))
+                } else {
+                    format!("{k}='{v}'")
+                }
+            } else {
+                format!("{k}={v}")
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -384,10 +399,21 @@ pub fn run_after_exit(launch: &Launch, dir: &std::path::Path, vars: &[(&'static 
 
 /// The Unix script: the pre-launch command (in a subshell, so its `exit` doesn't end the script
 /// before the message), then the rest of the arguments as the program.
-fn script(pre_launch: &str) -> String {
+fn script(pre_launch: &str, report: bool) -> String {
+    // A caller without a terminal can distinguish a failed pre-launch command
+    // from a game exiting with the same status. Keep the path out of shell text
+    // and restore the original positional arguments before running either.
+    let (setup, ready) = if report {
+        (
+            "horizon_ready=$1; shift\n",
+            ": > \"$horizon_ready\" || exit 1\n",
+        )
+    } else {
+        ("", "")
+    };
     format!(
-        "(\n{pre_launch}\n) || {{ s=$?; echo \"The pre-launch command failed (exit $s), so the \
-         game did not start.\" >&2; exit $s; }}\nexec \"$@\""
+        "{setup}(\n{pre_launch}\n) || {{ s=$?; echo \"The pre-launch command failed (exit $s), so the \
+         game did not start.\" >&2; exit $s; }}\n{ready}exec \"$@\""
     )
 }
 
@@ -405,7 +431,7 @@ fn cmd_line(line: &str) -> Command {
 }
 
 #[path = "launch/hook.rs"]
-mod hook;
+pub(crate) mod hook;
 
 /// The hand-off of a start whose pre-launch command could be stopped: once Stop was pressed
 /// (`stop`), the game does not start, even when the command had already succeeded.
@@ -477,6 +503,16 @@ pub enum Plan {
 /// The plan for `words` (the game's program and arguments) with `launch`, on Windows or not,
 /// with what the computer has for the switches.
 pub fn plan(launch: &Launch, words: Vec<OsString>, windows: bool, found: &Found) -> Plan {
+    plan_with_report(launch, words, windows, found, false)
+}
+
+fn plan_with_report(
+    launch: &Launch,
+    words: Vec<OsString>,
+    windows: bool,
+    found: &Found,
+    report: bool,
+) -> Plan {
     let mut all = switch_programs(launch, found);
     all.extend(split_args(&launch.wrapper).into_iter().map(OsString::from));
     all.extend(words);
@@ -484,7 +520,7 @@ pub fn plan(launch: &Launch, words: Vec<OsString>, windows: bool, found: &Found)
     match (pre.is_empty(), windows) {
         (true, _) => Plan::Direct(all),
         (false, false) => Plan::Shell {
-            script: script(pre),
+            script: script(pre, report),
             words: all,
         },
         (false, true) => Plan::Cmd {
@@ -504,10 +540,15 @@ pub fn wrap(cmd: Command, launch: &Launch) -> Result<Command, String> {
 
 /// [`wrap`] for a start the window can stop: setting `stop` ends a pre-launch command still
 /// running, with what it started.
-pub fn wrap_stoppable(
+pub fn wrap_stoppable(cmd: Command, launch: &Launch, stop: &AtomicBool) -> Result<Command, String> {
+    wrap_with_report(cmd, launch, stop, None)
+}
+
+pub(crate) fn wrap_with_report(
     mut cmd: Command,
     launch: &Launch,
     stop: &AtomicBool,
+    ready: Option<&std::path::Path>,
 ) -> Result<Command, String> {
     crate::run_leases::snapshot(&mut cmd);
     #[cfg(windows)]
@@ -545,11 +586,15 @@ pub fn wrap_stoppable(
         out.envs(switch_env(launch, &found));
         apply_environment(out, launch);
     };
-    let mut out = match plan(launch, words, cfg!(windows), &found) {
+    let mut out = match plan_with_report(launch, words, cfg!(windows), &found, ready.is_some()) {
         Plan::Direct(words) => direct(&words),
         Plan::Shell { script, words } => {
             let mut c = Command::new("/bin/sh");
-            c.arg("-c").arg(script).arg("horizon").args(words);
+            c.arg("-c").arg(script).arg("horizon");
+            if let Some(path) = ready {
+                c.arg(path);
+            }
+            c.args(words);
             c
         }
         Plan::Cmd { line, words } => {

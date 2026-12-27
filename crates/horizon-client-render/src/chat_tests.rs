@@ -1,10 +1,18 @@
 use super::*;
 use crate::{font::Font, hud::Rect};
 use std::collections::HashMap;
+use winit::keyboard::KeyCode as K;
 
 /// The Chat option's default: no restriction.
 fn full() -> ChatAbilities {
     ChatAbilities::new(ChatVisibility::Full)
+}
+
+fn game_commands(registries: &Registries) -> Commands<'_> {
+    Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries,
+    }
 }
 
 #[test]
@@ -19,17 +27,13 @@ fn a_multi_line_message_is_one_marked_log_line() {
 
 #[test]
 fn accepted_suggestions_report_utf16_ranges_and_tab_cycles() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries {
         players: vec!["Steve".into(), "Steven".into()],
         ..Registries::default()
     };
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
     screen.type_text(&m, &c, "😀 hi st");
     assert!(screen.take_suggestion_completion().is_none());
@@ -66,17 +70,13 @@ fn accepted_suggestions_report_utf16_ranges_and_tab_cycles() {
 
 #[test]
 fn clicked_suggestion_reports_the_actual_length_limited_input() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries {
         players: vec!["Steve".into()],
         ..Registries::default()
     };
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
     screen.input.max_length = 6;
     screen.type_text(&m, &c, "hi st");
@@ -313,10 +313,7 @@ fn locate_coordinates_fill_chat_with_teleport_without_submitting() {
     let font = font();
     let m = Measure(&font);
     let registries = Registries::default();
-    let commands = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let commands = game_commands(&registries);
     // Structures and POIs use relative Y; biome results include absolute Y.
     for (y, expected) in [
         (None, "/tp @s -1136 ~ 848"),
@@ -359,10 +356,7 @@ fn a_double_click_in_the_chat_box_selects_the_word() {
     let font = font();
     let m = Measure(&font);
     let registries = Registries::default();
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
     screen.type_text(&m, &c, "hello world");
     // The pointer on the last letter: the first click places the caret there,
@@ -382,10 +376,7 @@ fn explicit_single_clicks_do_not_turn_into_word_selection() {
     let font = font();
     let m = Measure(&font);
     let registries = Registries::default();
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     let mut screen = ChatScreen::new(&m, &c, "hello world", false, 0, 640, 360, full());
     let x = f64::from(screen.input.x) + f64::from(font.width("hello world")) - 1.0;
     let y = f64::from(screen.input.y) + 2.0;
@@ -400,16 +391,58 @@ fn explicit_single_clicks_do_not_turn_into_word_selection() {
 }
 
 #[test]
+fn dragging_in_the_chat_box_selects_the_dragged_range() {
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let c = game_commands(&registries);
+    let mut screen = ChatScreen::new(&m, &c, "hello world", false, 0, 640, 360, full());
+    let x0 = f64::from(screen.input.x);
+    let x = |text: &str| x0 + f64::from(font.width(text));
+    let y = f64::from(screen.input.y) + 2.0;
+
+    assert!(screen.click_event(&m, &c, x("hello "), y, false));
+    assert_eq!((screen.input.highlight, screen.input.cursor), (6, 6));
+    screen.drag(&m, x("hello world"));
+    assert_eq!((screen.input.highlight, screen.input.cursor), (6, 11));
+    assert_eq!(screen.input.selected_text(), "world");
+
+    screen.release();
+    screen.drag(&m, x("he"));
+    assert_eq!(screen.input.selected_text(), "world");
+
+    assert!(screen.click_event(&m, &c, x(""), y, false));
+    screen.drag(&m, 10_000.0);
+    assert_eq!(screen.input.selected_text(), "hello world");
+    screen.release();
+
+    assert!(screen.click_event(&m, &c, x("hello world"), y, false));
+    screen.drag(&m, -10_000.0);
+    assert_eq!(screen.input.selected_text(), "hello world");
+}
+
+#[test]
+fn a_drag_that_started_outside_the_chat_box_does_not_select() {
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let c = game_commands(&registries);
+    let mut screen = ChatScreen::new(&m, &c, "hello world", false, 0, 640, 360, full());
+    let x0 = f64::from(screen.input.x);
+    assert!(!screen.click_event(&m, &c, x0 + 4.0, 300.0, false));
+    screen.drag(&m, x0);
+    assert_eq!((screen.input.highlight, screen.input.cursor), (11, 11));
+    assert_eq!(screen.input.selected_text(), "");
+}
+
+#[test]
 fn history_arrows_recall_messages_and_restore_the_draft() {
     use winit::keyboard::KeyCode::{ArrowDown, ArrowUp};
 
     let font = font();
     let m = Measure(&font);
     let registries = Registries::default();
-    let commands = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let commands = game_commands(&registries);
     let history = VecDeque::from(["first message".to_owned(), "latest message".to_owned()]);
     let mut screen = ChatScreen::new(
         &m,
@@ -444,10 +477,7 @@ fn chat_history_capacity_is_shared_by_messages_display_and_recall() {
     let font = font();
     let m = Measure(&font);
     let registries = Registries::default();
-    let commands = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let commands = game_commands(&registries);
     let shown = |chat: &Chat| {
         chat.layout(360, 0.0, true)
             .into_iter()
@@ -536,10 +566,7 @@ fn a_restored_draft_is_grey_italic_and_one_backspace_clears_it() {
     let font = font();
     let m = Measure(&font);
     let registries = Registries::default();
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     // The input's own text as the game draws it: x 4, y height - 12.
     let input_text = |screen: &mut ChatScreen| -> Text {
         screen
@@ -836,10 +863,7 @@ fn the_chat_option_decides_what_may_be_sent() {
     let font = font();
     let m = Measure(&font);
     let registries = Registries::default();
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     let enter = |screen: &mut ChatScreen| {
         screen.key(
             &m,
@@ -873,6 +897,58 @@ fn the_chat_option_decides_what_may_be_sent() {
     }
 }
 
+/// `Minecraft.computeChatAbilities`: on a multiplayer server the launcher
+/// and profile restrictions take the messages and player messages (as
+/// Commands Only does) and leave the commands and system messages; off one
+/// they do not apply, whatever the launcher and profile say.
+#[test]
+fn the_launcher_and_profile_restrictions_take_only_the_chat() {
+    let fields = |a: &ChatAbilities| {
+        (
+            a.send_messages,
+            a.send_commands,
+            a.receive_player_messages,
+            a.receive_system_messages,
+        )
+    };
+    // Single player: the option alone, profile and launcher flags aside.
+    for (allows_chat, chat_allowed) in [(true, true), (false, true), (true, false), (false, false)]
+    {
+        let abilities =
+            ChatAbilities::compute(ChatVisibility::Full, false, allows_chat, chat_allowed);
+        assert_eq!(
+            fields(&abilities),
+            (true, true, true, true),
+            "single player"
+        );
+        assert!(!abilities.any_restriction());
+    }
+    // Multiplayer with chat allowed by both: the option alone.
+    let abilities = ChatAbilities::compute(ChatVisibility::Full, true, true, true);
+    assert_eq!(fields(&abilities), (true, true, true, true));
+    assert!(!abilities.any_restriction());
+    // Either restriction alone takes the chat and player messages only.
+    for (allows_chat, chat_allowed) in [(false, true), (true, false), (false, false)] {
+        let abilities =
+            ChatAbilities::compute(ChatVisibility::Full, true, allows_chat, chat_allowed);
+        assert_eq!(
+            fields(&abilities),
+            (false, true, false, true),
+            "launcher {allows_chat}, profile {chat_allowed}"
+        );
+        assert!(abilities.any_restriction());
+        assert!(!abilities.allows("hi"));
+        assert!(abilities.allows("/time set day"));
+        assert!(!abilities.shows(ChatSource::Player));
+        assert!(abilities.shows(ChatSource::Server));
+    }
+    // The option's stronger restrictions still take what they take on top.
+    let abilities = ChatAbilities::compute(ChatVisibility::Hidden, true, true, false);
+    assert_eq!(fields(&abilities), (false, false, false, false));
+    let abilities = ChatAbilities::compute(ChatVisibility::System, true, false, true);
+    assert_eq!(fields(&abilities), (false, true, false, true));
+}
+
 /// The restriction the option sets is a usage line: red, under the input, for
 /// a command the Chat option takes and for a message it takes.
 #[test]
@@ -880,10 +956,7 @@ fn restricted_input_says_why_it_will_not_send() {
     let font = font();
     let m = Measure(&font);
     let registries = Registries::default();
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     let usage = |visibility, line: &str| {
         let mut screen = ChatScreen::new(
             &m,
@@ -927,18 +1000,16 @@ fn the_chat_option_filters_the_lines_both_ways() {
     let says = |chat: &mut Chat, text: &str, source| {
         chat.add_message(&font, Text::literal(text), None, source, 0, false);
     };
-    let shown =
-        |chat: &Chat| -> Vec<String> { chat.lines.iter().map(|l| l.content.plain()).collect() };
     says(&mut chat, "player", ChatSource::Player);
     says(&mut chat, "server", ChatSource::Server);
     chat.set_abilities(&font, ChatAbilities::new(ChatVisibility::System));
-    assert_eq!(shown(&chat), ["server"]);
+    assert_eq!(stored(&chat), ["server"]);
     says(&mut chat, "dropped", ChatSource::Player);
     chat.set_abilities(&font, ChatAbilities::new(ChatVisibility::Hidden));
     says(&mut chat, "client", ChatSource::Client);
-    assert_eq!(shown(&chat), ["client"]);
+    assert_eq!(stored(&chat), ["client"]);
     chat.set_abilities(&font, ChatAbilities::new(ChatVisibility::Full));
-    assert_eq!(shown(&chat), ["client", "server", "player"]);
+    assert_eq!(stored(&chat), ["client", "server", "player"]);
 }
 
 /// A server's own chat: a guest's line is a player message, so the
@@ -994,19 +1065,17 @@ fn a_deleted_message_shows_60_ticks_then_becomes_the_marker() {
         110,
         false,
     );
-    let lines =
-        |chat: &Chat| -> Vec<String> { chat.lines.iter().map(|l| l.content.plain()).collect() };
     let marker = Chat::deleted_marker().plain();
     chat.delete_message_with(&font, &secret, 130);
     assert_eq!(
-        lines(&chat),
+        stored(&chat),
         ["<Alex> hi", "<Steve> secret"],
         "too new: delayed"
     );
     chat.process_deletions(&font, 159);
-    assert_eq!(lines(&chat), ["<Alex> hi", "<Steve> secret"]);
+    assert_eq!(stored(&chat), ["<Alex> hi", "<Steve> secret"]);
     chat.process_deletions(&font, 160);
-    assert_eq!(lines(&chat), ["<Alex> hi".to_owned(), marker.clone()]);
+    assert_eq!(stored(&chat), ["<Alex> hi".to_owned(), marker.clone()]);
     assert!(chat.deletions.is_empty());
     let line = &chat.lines[1];
     assert_eq!(line.tag.as_ref().map(|t| t.color), Some(SYSTEM_INDICATOR));
@@ -1024,10 +1093,10 @@ fn a_deleted_message_shows_60_ticks_then_becomes_the_marker() {
     // A message shown 60 ticks already is replaced at once; an unknown or
     // already deleted signature changes nothing.
     chat.delete_message_with(&font, &[8; 256], 170);
-    assert_eq!(lines(&chat), [marker.clone(), marker.clone()]);
+    assert_eq!(stored(&chat), [marker.clone(), marker.clone()]);
     chat.delete_message_with(&font, &secret, 200);
     chat.delete_message_with(&font, &[9; 256], 200);
-    assert_eq!(lines(&chat), [marker.clone(), marker]);
+    assert_eq!(stored(&chat), [marker.clone(), marker]);
     assert!(chat.deletions.is_empty());
 }
 
@@ -1119,20 +1188,18 @@ fn timestamps_and_compact_chat_change_the_lines_not_the_messages() {
             false,
         );
     };
-    let shown =
-        |chat: &Chat| -> Vec<String> { chat.lines.iter().map(|l| l.content.plain()).collect() };
     says(&mut chat, "gg");
     says(&mut chat, "gg");
     says(&mut chat, "gg");
-    assert_eq!(shown(&chat), ["gg (x3)"]);
+    assert_eq!(stored(&chat), ["gg (x3)"]);
     says(&mut chat, "wp");
     says(&mut chat, "gg");
-    assert_eq!(shown(&chat), ["gg", "wp", "gg (x3)"]);
+    assert_eq!(stored(&chat), ["gg", "wp", "gg (x3)"]);
     assert_eq!(chat.received, 5, "every message still counts as received");
     chat.qol.timestamps = true;
     chat.rewrap(&font);
     assert_eq!(
-        shown(&chat),
+        stored(&chat),
         ["[09:05] gg", "[09:05] wp", "[09:05] gg (x3)"]
     );
     // Copying takes the message as it came: no time, no count.
@@ -1140,7 +1207,7 @@ fn timestamps_and_compact_chat_change_the_lines_not_the_messages() {
     // Turned off, the history shows each repeat as it was counted.
     chat.qol = ChatQol::default();
     chat.rewrap(&font);
-    assert_eq!(shown(&chat), ["gg", "wp", "gg (x3)"]);
+    assert_eq!(stored(&chat), ["gg", "wp", "gg (x3)"]);
 }
 
 /// PvP & HUD's chat search: only the messages holding the query show, in any case; clearing
@@ -1159,11 +1226,9 @@ fn the_chat_search_keeps_the_matching_messages() {
             false,
         );
     }
-    let shown =
-        |chat: &Chat| -> Vec<String> { chat.lines.iter().map(|l| l.content.plain()).collect() };
     chat.set_search_with(&font, Some("alpha"));
     assert!(chat.searching());
-    assert_eq!(shown(&chat), ["ALPHABET soup", "Alpha one"]);
+    assert_eq!(stored(&chat), ["ALPHABET soup", "Alpha one"]);
     // A new message that doesn't match stays out of sight until the search ends.
     chat.add_message(
         &font,
@@ -1173,11 +1238,11 @@ fn the_chat_search_keeps_the_matching_messages() {
         0,
         false,
     );
-    assert_eq!(shown(&chat).len(), 2);
+    assert_eq!(stored(&chat).len(), 2);
     chat.set_search_with(&font, Some("  "));
     assert!(!chat.searching());
     assert_eq!(
-        shown(&chat),
+        stored(&chat),
         ["gamma", "ALPHABET soup", "beta", "Alpha one"]
     );
 }
@@ -1280,6 +1345,153 @@ fn a_click_on_the_queue_row_is_the_next_held_message() {
     assert!(at(&chat, 0.5, bottom + 2.0).is_none());
 }
 
+/// A piece of chat text that does `click` when pressed.
+fn link(text: &str, click: &ClickEvent, color: Option<u32>) -> Text {
+    Text::styled(
+        text,
+        Style {
+            click: Some(click.clone()),
+            color,
+            ..Style::default()
+        },
+    )
+}
+
+fn middle([x, y, w, h]: [f32; 4]) -> (f64, f64) {
+    (f64::from(x + w / 2.0), f64::from(y + h / 2.0))
+}
+
+/// What a controller's focus lands on in the open chat: each link, as wide as its text and as tall
+/// as its line, and a press at its middle is that link's click.
+#[test]
+fn the_links_of_the_lines_in_view_are_press_targets() {
+    let font = font();
+    let run = ClickEvent::RunCommand("/say hi".into());
+    let fill = ClickEvent::SuggestCommand("/tp 1 2 3".into());
+    let height = 361;
+    for scale in [0.5, 1.0] {
+        let mut chat = Chat::default();
+        chat.options.scale = scale;
+        add(&mut chat, &font, Text::literal("no link here"));
+        // One link in two colours, then another on the same line.
+        let line = Text::literal("Run ")
+            .append(link("[cli", &run, None))
+            .append(link("ck]", &run, Some(text::GREEN)))
+            .append(Text::literal(" or "))
+            .append(link("[fill]", &fill, None));
+        add(&mut chat, &font, line);
+
+        let targets = chat.press_targets(&font, height, false);
+        let texts: Vec<&str> = targets.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["[click]", "[fill]"]);
+        let scale = scale as f32;
+        let line_height = chat.options.line_height() as f32;
+        let bottom = ((height - 40) as f32 / scale).floor();
+        let mut left = 4.0 + font.width("Run ");
+        for (target, click) in targets.iter().zip([&run, &fill]) {
+            let text = &target.text;
+            let width = font.width(text);
+            // The text's own place from a pixel left of it; its outline a pixel past its
+            // right and under the line.
+            let top = bottom - line_height;
+            let expected = [left - 1.0, top, width, line_height].map(|v| v * scale);
+            assert_eq!(target.rect, expected, "{text} at scale {scale}");
+            let outline = [left - 1.0, top, width + 1.0, line_height + 1.0].map(|v| v * scale);
+            assert_eq!(target.outline, outline, "{text} at scale {scale}");
+            let (x, y) = middle(target.rect);
+            assert_eq!(chat.click_at(&font, height, x, y).as_ref(), Some(click));
+            left += width + font.width(" or ");
+        }
+
+        // PvP & HUD's copy on click: the text between the links copies its message, so it is a
+        // target too, on the older line above as well.
+        let targets = chat.press_targets(&font, height, true);
+        let texts: Vec<&str> = targets.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["Run ", "[click]", " or ", "[fill]", "no link here"]);
+        for PressTarget { text, rect, .. } in &targets {
+            let (x, y) = middle(*rect);
+            let plain = !text.starts_with('[');
+            assert_eq!(
+                chat.click_at(&font, height, x, y).is_none(),
+                plain,
+                "{text}"
+            );
+            assert!(chat.message_at(height, x, y).is_some(), "{text}");
+        }
+    }
+}
+
+/// Lines scrolled out of the open chat are no targets, and the queue row under the messages is
+/// one while it holds something.
+#[test]
+fn press_targets_follow_the_scroll_and_the_queue_row() {
+    let font = font();
+    let mut chat = Chat::default();
+    let height = 361;
+    let command = |i: usize| ClickEvent::RunCommand(format!("/line {i}"));
+    for i in 0..30 {
+        add(&mut chat, &font, link("[go]", &command(i), None));
+    }
+    let page = chat.lines_per_page(true);
+    for scroll in [0, 5] {
+        chat.scroll = scroll;
+        let targets = chat.press_targets(&font, height, false);
+        assert_eq!(targets.len(), page);
+        // From the newest line in view up.
+        for (row, target) in targets.iter().enumerate() {
+            let (x, y) = middle(target.rect);
+            let expected = Some(command(29 - scroll - row));
+            assert_eq!(chat.click_at(&font, height, x, y), expected);
+        }
+    }
+
+    chat.queue = 2;
+    let targets = chat.press_targets(&font, height, false);
+    assert_eq!(targets.len(), page + 1);
+    let (x, y) = middle(targets[page].rect);
+    let style = chat.queue_style_at(&font, height, x, y);
+    assert!(matches!(
+        style.and_then(|s| s.click),
+        Some(ClickEvent::Custom { id, .. }) if id.as_str() == QUEUE_EXPAND_ID
+    ));
+    assert_eq!(chat.click_at(&font, height, x, y), None);
+}
+
+/// The D-pad steps between neighbouring targets, lines above and below and links side by side:
+/// a step only goes to a rectangle that doesn't overlap the focused one.
+#[test]
+fn the_d_pad_steps_between_neighbouring_lines_and_links() {
+    use horizon_client_input::gamepad::{Button, focus_step_strict};
+    let font = font();
+    let run = ClickEvent::RunCommand("/say hi".into());
+    let fill = ClickEvent::SuggestCommand("/tp 1 2 3".into());
+    for scale in [0.5, 1.0] {
+        let mut chat = Chat::default();
+        chat.options.scale = scale;
+        add(&mut chat, &font, link("[go]", &run, None));
+        add(
+            &mut chat,
+            &font,
+            link("[go]", &run, None).append(link("[fill]", &fill, None)),
+        );
+        chat.queue = 1;
+        // The newest line's two links, the older line's, then the queue row.
+        let rects: Vec<[f32; 4]> = chat
+            .press_targets(&font, 361, false)
+            .into_iter()
+            .map(|t| t.rect)
+            .collect();
+        assert_eq!(rects.len(), 4, "at scale {scale}");
+        let step = |from: usize, button| focus_step_strict(rects[from], button, &rects);
+        assert_eq!(step(0, Button::DPadRight), Some(1), "at scale {scale}");
+        assert_eq!(step(1, Button::DPadLeft), Some(0), "at scale {scale}");
+        assert_eq!(step(0, Button::DPadUp), Some(2), "at scale {scale}");
+        assert_eq!(step(2, Button::DPadDown), Some(0), "at scale {scale}");
+        assert_eq!(step(0, Button::DPadDown), Some(3), "at scale {scale}");
+        assert_eq!(step(3, Button::DPadUp), Some(0), "at scale {scale}");
+    }
+}
+
 /// A repeat merged by compact chat leaves a reader scrolled up where they were.
 #[test]
 fn a_compact_repeat_keeps_the_scrolled_view_still() {
@@ -1372,10 +1584,7 @@ fn a_chat_option_change_keeps_the_readers_place_but_a_rescale_does_not() {
     chat.set_abilities(&font, ChatAbilities::new(ChatVisibility::System));
     assert_eq!(chat.scroll, 3);
     assert!(chat.new_since_scroll);
-    let atlas = crate::hud::HudAtlas::build(&crate::resource_source::ResourceSource::directory(
-        "/nonexistent/horizon-test-assets".into(),
-    ))
-    .unwrap();
+    let atlas = crate::hud::test_atlas();
     chat.rescale(&atlas);
     assert_eq!(chat.scroll, 0);
     assert!(!chat.new_since_scroll);
@@ -1388,10 +1597,7 @@ fn the_suggestion_list_asks_for_the_pointing_hand() {
     let font = font();
     let m = Measure(&font);
     let registries = Registries::default();
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
     screen.type_text(&m, &c, "/");
     let rect = screen
@@ -1423,17 +1629,13 @@ fn shown(screen: &ChatScreen) -> Vec<&str> {
 /// those starting with the typed word, compared as typed.
 #[test]
 fn mods_chat_suggestions_join_the_players_in_vanillas_order() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries {
         players: vec!["Steve".into(), "Alex".into()],
         ..Registries::default()
     };
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
     screen.type_text(&m, &c, "hi st");
     let (input, cursor) = screen.take_chat_query().expect("plain chat asks mods");
@@ -1462,14 +1664,10 @@ fn mods_chat_suggestions_join_the_players_in_vanillas_order() {
 /// cursor). It is shown whether or not it starts with that word.
 #[test]
 fn a_mods_chat_suggestion_replaces_the_word_before_the_cursor() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries::default();
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
     screen.type_text(&m, &c, "hi :sm there");
     screen.edit_input(&m, &c, |field| field.set_cursor_and_highlight(&m, 6));
@@ -1496,17 +1694,13 @@ fn a_mods_chat_suggestion_replaces_the_word_before_the_cursor() {
 /// opens on does; an answer for text that has since changed joins nothing.
 #[test]
 fn chat_suggestions_leave_commands_blank_text_and_stale_answers_alone() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries {
         permission: 4,
         ..Registries::default()
     };
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     let new =
         |initial: &str, draft: bool| ChatScreen::new(&m, &c, initial, draft, 0, 640, 360, full());
 
@@ -1545,17 +1739,13 @@ fn chat_suggestions_leave_commands_blank_text_and_stale_answers_alone() {
 /// names for the same word.
 #[test]
 fn after_a_completion_mods_are_asked_at_the_lists_cursor() {
-    use winit::keyboard::KeyCode as K;
     let font = font();
     let m = Measure(&font);
     let registries = Registries {
         players: vec!["Alex".into(), "Theresa".into()],
         ..Registries::default()
     };
-    let c = Commands {
-        dispatcher: crate::command::vanilla::game_dispatcher(),
-        registries: &registries,
-    };
+    let c = game_commands(&registries);
     let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
     screen.type_text(&m, &c, "hi al ther");
     screen.edit_input(&m, &c, |field| field.set_cursor_and_highlight(&m, 5));
@@ -1593,6 +1783,7 @@ fn stored(chat: &Chat) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "daily"]
 fn a_long_message_keeps_the_newest_hundred_lines_newest_first() {
     let font = font();
     let mut chat = Chat::default();
@@ -1615,4 +1806,360 @@ fn a_long_message_keeps_the_newest_hundred_lines_newest_first() {
     }
     assert!(over_100, "one message must wrap into more than 100 lines");
     assert!((2..100).contains(&few_lines), "got {few_lines}");
+}
+
+#[test]
+fn a_keyed_chat_line_is_replaced_in_place_and_keeps_its_position() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.add_message(
+        &font,
+        Text::literal("before"),
+        None,
+        ChatSource::Client,
+        10,
+        false,
+    );
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("LP: 100"),
+        None,
+        ChatSource::Client,
+        20,
+        false,
+    );
+    chat.add_message(
+        &font,
+        Text::literal("after"),
+        None,
+        ChatSource::Client,
+        30,
+        false,
+    );
+    assert_eq!(stored(&chat), ["after", "LP: 100", "before"]);
+    assert_eq!(chat.received, 3);
+    assert_eq!(chat.take_receipts(3), ["after", "LP: 100", "before"]);
+
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("LP: 250"),
+        90,
+        false,
+    ));
+    assert_eq!(stored(&chat), ["after", "LP: 250", "before"]);
+    assert_eq!(chat.messages[1].added, 90);
+    assert_eq!(chat.lines[1].added, 90);
+    assert_eq!(chat.received, 4);
+    assert_eq!(chat.take_receipts(1), ["LP: 250"]);
+
+    assert!(
+        !chat.replace_keyed_with(&font, "alpha", "missing", Text::literal("nope"), 100, false,)
+    );
+    assert_eq!(chat.received, 4);
+}
+
+#[test]
+fn a_keyed_chat_line_can_be_removed() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.add_message(
+        &font,
+        Text::literal("plain"),
+        None,
+        ChatSource::Client,
+        10,
+        false,
+    );
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("status 1"),
+        None,
+        ChatSource::Client,
+        20,
+        false,
+    );
+    chat.add_message(
+        &font,
+        Text::literal("newer"),
+        None,
+        ChatSource::Client,
+        30,
+        false,
+    );
+
+    assert_eq!(chat.remove_keyed_with(&font, "alpha", "status", false), 1);
+    assert_eq!(stored(&chat), ["newer", "plain"]);
+    assert_eq!(chat.remove_keyed_with(&font, "alpha", "status", false), 0);
+
+    // Re-adding under the same key after removal places it at the newest position.
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("status 2"),
+        None,
+        ChatSource::Client,
+        40,
+        false,
+    );
+    assert_eq!(stored(&chat), ["status 2", "newer", "plain"]);
+}
+
+#[test]
+fn another_mods_chat_line_with_the_same_key_is_left_alone() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.add_message(
+        &font,
+        Text::literal("untagged"),
+        None,
+        ChatSource::Client,
+        10,
+        false,
+    );
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("alpha 1"),
+        None,
+        ChatSource::Client,
+        20,
+        false,
+    );
+    chat.set_next_key("beta", "status");
+    chat.add_message(
+        &font,
+        Text::literal("beta 1"),
+        None,
+        ChatSource::Client,
+        30,
+        false,
+    );
+
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("alpha 2"),
+        40,
+        false,
+    ));
+    assert_eq!(stored(&chat), ["beta 1", "alpha 2", "untagged"]);
+
+    assert_eq!(chat.remove_keyed_with(&font, "alpha", "status", false), 1);
+    assert_eq!(stored(&chat), ["beta 1", "untagged"]);
+    assert_eq!(chat.remove_keyed_with(&font, "alpha", "status", false), 0);
+    assert_eq!(stored(&chat), ["beta 1", "untagged"]);
+}
+
+#[test]
+fn compact_chat_does_not_merge_a_keyed_line() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.qol.compact = true;
+
+    chat.add_message(
+        &font,
+        Text::literal("same"),
+        None,
+        ChatSource::Client,
+        10,
+        false,
+    );
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("same"),
+        None,
+        ChatSource::Client,
+        20,
+        false,
+    );
+    chat.add_message(
+        &font,
+        Text::literal("same"),
+        None,
+        ChatSource::Client,
+        30,
+        false,
+    );
+    assert_eq!(stored(&chat), ["same", "same", "same"]);
+    assert_eq!(chat.messages.len(), 3);
+
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("updated"),
+        40,
+        false,
+    ));
+    assert_eq!(stored(&chat), ["same", "updated", "same"]);
+}
+
+#[test]
+fn a_keyed_replacement_that_wraps_to_more_or_fewer_lines_keeps_the_readers_place() {
+    let font = font();
+    let mut chat = Chat::default();
+    for i in 0..30 {
+        chat.add_message(
+            &font,
+            Text::literal(format!("msg {i}")),
+            None,
+            ChatSource::Client,
+            i,
+            true,
+        );
+    }
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("short"),
+        None,
+        ChatSource::Client,
+        30,
+        true,
+    );
+
+    chat.scroll_by(5, true);
+    assert_eq!(chat.scroll, 5);
+    let anchor = chat.lines[chat.scroll].content.plain();
+    assert!(!chat.new_since_scroll);
+
+    let wide = "word ".repeat(chat.max_width() as usize / 2);
+    assert!(chat.replace_keyed_with(&font, "alpha", "status", Text::literal(wide), 40, true,));
+    let expanded = chat.messages[0].wrapped;
+    assert!(expanded > 1, "replacement should wrap to multiple lines");
+    assert_eq!(chat.lines[chat.scroll].content.plain(), anchor);
+    assert!(chat.new_since_scroll);
+
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("short again"),
+        50,
+        true,
+    ));
+    assert_eq!(chat.messages[0].wrapped, 1);
+    assert_eq!(chat.scroll, 5);
+    assert_eq!(chat.lines[chat.scroll].content.plain(), anchor);
+}
+
+#[test]
+fn a_keyed_replacement_follows_the_timestamps_and_the_search() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.qol.timestamps = true;
+    chat.clock = Some((9, 15));
+    chat.set_next_key("alpha", "status");
+    chat.add_message(
+        &font,
+        Text::literal("altar 10"),
+        None,
+        ChatSource::Client,
+        10,
+        false,
+    );
+    assert_eq!(stored(&chat), ["[09:15] altar 10"]);
+
+    chat.clock = Some((9, 42));
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("altar 20"),
+        20,
+        false,
+    ));
+    assert_eq!(stored(&chat), ["[09:42] altar 20"]);
+
+    chat.set_search_with(&font, Some("soul"));
+    assert!(stored(&chat).is_empty());
+
+    assert!(chat.replace_keyed_with(
+        &font,
+        "alpha",
+        "status",
+        Text::literal("soul 99"),
+        30,
+        false,
+    ));
+    assert_eq!(stored(&chat), ["[09:42] soul 99"]);
+}
+
+/// `ComponentRenderUtils.clipText`: a prompt wider than the chat width is cut
+/// at the width left after the ellipsis and ends in "..."; one that fits is
+/// drawn whole.
+#[test]
+fn an_overlong_prompt_is_clipped_with_an_ellipsis_at_the_chat_width() {
+    let font = font();
+    let chat = Chat::default();
+    let plain = Style::default();
+    let a = font.advance('a', &plain);
+    let dot = font.advance('.', &plain);
+    assert!(a > 0.0 && dot > 0.0, "the test font measures its glyphs");
+    let max_width = chat.options.width_px() as f32;
+    let kept = ((max_width - 3.0 * dot) / a).floor() as usize;
+    let drawn = |prompt: Text| {
+        chat.prompt_above(&font, 200, prompt, 1)
+            .into_iter()
+            .find_map(|d| match d {
+                GuiDraw::Text { text, .. } => Some(text.plain()),
+                _ => None,
+            })
+            .expect("the prompt row draws its text")
+    };
+    assert_eq!(
+        drawn(Text::literal("Chat is restricted")),
+        "Chat is restricted"
+    );
+    let text = drawn(Text::literal("a".repeat(kept + 5)));
+    assert_eq!(text, format!("{}...", "a".repeat(kept)));
+    let width: f32 = text.chars().map(|c| font.advance(c, &plain)).sum();
+    assert!(width <= max_width, "{width} within {max_width}");
+}
+
+/// Lines a mod keeps across a change of server must not act on the next one.
+#[test]
+fn kept_lines_lose_the_clicks_that_act_on_a_server() {
+    let font = font();
+    let tag = std::sync::Arc::new(horizon_core::nbt::Tag::String("minecraft:quests".into()));
+    let url = ClickEvent::OpenUrl("https://example.com".into());
+    let copy = ClickEvent::CopyToClipboard("copied".into());
+    let clicks = [
+        (ClickEvent::RunCommand("/pay x 1000".into()), None),
+        (ClickEvent::SuggestCommand("/pay x 1000".into()), None),
+        (ClickEvent::ShowDialog(tag), None),
+        (
+            ClickEvent::Custom {
+                id: "a:b".into(),
+                payload: None,
+            },
+            None,
+        ),
+        (url.clone(), Some(url)),
+        (copy.clone(), Some(copy)),
+    ];
+    for (click, kept) in clicks {
+        let mut chat = Chat::default();
+        let hover = std::sync::Arc::new(Text::literal("hover"));
+        let line = Text::literal("press").with_style(&Style {
+            click: Some(click.clone()),
+            hover: Some(hover),
+            ..Style::default()
+        });
+        chat.add_message(&font, line, None, ChatSource::Server, 0, true);
+        assert_eq!(chat.click_at(&font, 360, 6.0, 315.0), Some(click));
+        chat.retire_server_clicks();
+        assert_eq!(chat.click_at(&font, 360, 6.0, 315.0), kept);
+        // Laid out again from the kept message, as a resize does.
+        chat.rewrap(&font);
+        assert_eq!(chat.click_at(&font, 360, 6.0, 315.0), kept);
+        assert_eq!(chat.recent_lines(1), ["press"]);
+        assert!(chat.hover_at(&font, 360, 6.0, 315.0).is_some());
+    }
 }

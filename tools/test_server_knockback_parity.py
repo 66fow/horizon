@@ -15,7 +15,7 @@ players made of vanilla's protocol code, joins them both and runs one script on 
   Bob's own ClientboundSetEntityMotionPacket (the knockback his client applies, Player.causeExtraKnockback),
   Alice's motion packets and her sprint flag as the server sets it are compared exactly;
 - Bob, in creative, hits an end crystal (his own push, and Alice's, in survival nine blocks away: she is hurt and
-  pushed by a blast Bob set off);
+  pushed by a blast Bob set off, or only hurt in Blast Protection armour);
 - a zombie hits Bob, twice: the knockback reaches Bob's client once his server-side copy has
   travelled a tick (the mob's hit, then ServerPlayer's travel, then ServerEntity.sendChanges). It is night, so
   that no zombie burns (a burning mob is in its hurt cooldown);
@@ -102,9 +102,12 @@ def mob_case(kind, weapon=SWORD, sprint=False, crit=False, air=False):
     if crit:
         lines += falling(0.8)
     lines += [f'hit {kind}', f'cmd Alice data get entity {mob} Motion']
+    # Speed up the round trips only after the hit has landed. The world is frozen
+    # for the entire trace, and the next live tick runs at the normal rate.
+    lines.append('cmd Alice tick rate 100')
     for _ in range(20):
         lines += ['tickstep', f'cmd Alice data get entity {mob} Pos', f'cmd Alice data get entity {mob} Motion']
-    lines += ['cmd Alice tick unfreeze', 'cmd Alice kill @e[type=!player]']
+    lines += ['cmd Alice tick rate 20', 'cmd Alice tick unfreeze', 'cmd Alice kill @e[type=!player]']
     if sprint:
         lines.append('sprint Alice off')
     lines += [*stand('Alice', A, -90), 'cmd Alice gamemode survival', 'cmd Bob gamemode survival',
@@ -194,15 +197,15 @@ def zombie_half_shield_case():
             'cmd Alice gamemode survival']
 
 
-def blast_case(blast, row, bystander=False):
+def blast_case(blast, row, bystander=None):
     """A blast two blocks east of Bob in creative, which hurts him not: an end crystal he hits himself, or primed TNT
     about to go off. The push his client is sent (the explosion packet's playerKnockback, ServerExplosion.hitPlayers)
     and his motion packet. Each case has a floor of its own (`row` blocks south), as a blast digs a crater.
 
     With `bystander`, Alice stands in survival nine blocks north of the crystal Bob hits: she is hurt (`/data get
-    entity @s Health`, her regeneration off so that no tick adds to it) and pushed by a blast she did not set off.
-    She wears Blast Protection IV netherite: its explosion knockback resistance cancels the push, so the case compares
-    the hurt and the blast packet without the separate motion-timing difference."""
+    entity @s Health`, her regeneration off so that no tick adds to it) by a blast she did not set off. `bare`, she is
+    pushed too: her motion packet carries the push as the blast left it, before her next travel. `armoured`, she wears
+    Blast Protection IV netherite, whose explosion knockback resistance cancels the push."""
     at, z = (V[0], V[1], V[2] + row), V[2] + row
     summon = {'crystal': f'cmd Alice summon minecraft:end_crystal {at[0] + 2} {at[1]} {z} {{ShowBottom:0b}}',
               'tnt': f'cmd Alice summon minecraft:tnt {at[0] + 2} {at[1]} {z} {{fuse:20s}}'}[blast]
@@ -211,11 +214,12 @@ def blast_case(blast, row, bystander=False):
     watcher = (at[0] + 2, at[1], z - 9)
     if bystander:
         lines += ['cmd Alice gamerule natural_health_regeneration false',
-                  f'cmd Alice tp Alice {watcher[0]} {watcher[1]} {watcher[2]} 0 0', *stand('Alice', watcher, 0),
-                  *[f'cmd Alice item replace entity @s armor.{slot} with minecraft:netherite_{piece}'
-                    '[enchantments={"minecraft:blast_protection":4}]'
-                    for slot, piece in (('head', 'helmet'), ('chest', 'chestplate'), ('legs', 'leggings'),
-                                        ('feet', 'boots'))]]
+                  f'cmd Alice tp Alice {watcher[0]} {watcher[1]} {watcher[2]} 0 0', *stand('Alice', watcher, 0)]
+    if bystander == 'armoured':
+        lines += [f'cmd Alice item replace entity @s armor.{slot} with minecraft:netherite_{piece}'
+                  '[enchantments={"minecraft:blast_protection":4}]'
+                  for slot, piece in (('head', 'helmet'), ('chest', 'chestplate'), ('legs', 'leggings'),
+                                      ('feet', 'boots'))]
     lines += ['ticks 20', summon, 'ticks 5']
     lines += ['attack Bob end_crystal', 'ticks 10'] if blast == 'crystal' else ['ticks 30']
     if bystander:
@@ -253,7 +257,8 @@ CASES = {
     'pvp-cooldown': pvp_case(cooldown=True),
     'zombie-hits-bob': mob_hits_case('zombie'),
     'crystal-creative': blast_case('crystal', 16),
-    'crystal-bystander': blast_case('crystal', 48, bystander=True),
+    'crystal-bystander': blast_case('crystal', 48, bystander='armoured'),
+    'crystal-bystander-bare': blast_case('crystal', 64, bystander='bare'),
     'tnt-creative': blast_case('tnt', 32),
     'pvp-takeoff': pvp_takeoff_case(),
 }
@@ -293,6 +298,17 @@ def left(deadline, what):
     if remaining <= 0:
         raise AssertionError(what)
     return remaining
+
+
+def wait_step(server, before, deadline):
+    """The step command replies before the tick. Each clock query waits for a new console reply."""
+    failure = f'{server.log_path.name}: tick step stalled at {before}'
+    while True:
+        now = game_time(server, left(deadline, failure))
+        if now == before + 1:
+            return now
+        if now != before:
+            raise AssertionError(f'{server.log_path.name}: tick step advanced from {before} to {now}')
 
 
 def frozen(server, timeout=60):
@@ -421,8 +437,7 @@ def run_side(label, server_command, client_command, build, world):
                     before = game_time(server)
                     client.stdin.write('cmd Alice tick step 1\n')
                     client.stdin.flush()
-                    while game_time(server) == before:
-                        time.sleep(0.05)
+                    wait_step(server, before, time.time() + 60)
                     sync()
                 elif word == 'takeoff-hit':
                     sync()
@@ -474,7 +489,7 @@ HEALTH = re.compile(r'^chat \S+ has the following entity data: (-?[0-9.]+)f$')
 
 def compared(lines):
     """Per case, what is compared: the mob's Pos and Motion (to 1e-9), Alice's health when a case reads it, and each
-    player's motion packets, the push each explosion packet carries for them and their sprint flag."""
+    player's motion packets, the impulse an explosion adds for them and their sprint flag."""
     cases = {}
     for line in lines:
         who, step, text = line.split(' ', 2)
@@ -518,11 +533,14 @@ def main():
     horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     client = ['java', '-Xmx1g', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.KnockbackClient']
 
-    world = generate_world(vanilla_server, build)
+    world = generate_world(vanilla_server, build, share=True)
     vanilla = compared(run_side('vanilla', vanilla_server, client, build, world))
     takeoff = [line for line in vanilla.get('pvp-takeoff', []) if line.startswith('Alice motion self ')]
     if len(takeoff) != 1 or not 0.4 < float(takeoff[0].split()[4]) < 0.43:
         raise AssertionError(f'pvp-takeoff: vanilla did not hit after the jump and before travel: {takeoff}')
+    pushed = [line for line in vanilla.get('crystal-bystander-bare', []) if line.startswith('Alice motion self ')]
+    if not any(max(abs(float(line.split()[axis])) for axis in (3, 5)) > 0.1 for line in pushed):
+        raise AssertionError(f'crystal-bystander-bare: the blast did not push Alice sideways in vanilla: {pushed}')
     horizon = compared(run_side('horizon', horizon_server, client, build, world))
     differ, fixed = [], []
     for case in CASES:

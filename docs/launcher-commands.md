@@ -74,6 +74,8 @@ Install a game program you have, such as a horizon-client built on your fork's A
 The program must match this computer's executable format and carry the exact `horizon-game-executable;`
 identity signature embedded by ordinary and launcher-generated games. It carries no mod API level or build id,
 and is not a signature of authenticity. Unmarked programs are refused.
+Linux imports must be 64-bit little-endian ELF builds for the launcher's architecture (x86_64 or aarch64);
+optional emulation of a different architecture is not detected.
 
 MCP: none: the player's switch.
 
@@ -151,14 +153,16 @@ Native mods (docs/modding/src/how-to/native-mods.md): compile flat Rust mod proj
 - `--catalog`
 - `--catalog-output`: Copy discovery catalogs into this caller-owned empty directory
 - `FOLDER`: A mod folder (horizon-mod.toml with [native], Cargo.toml and src/), or a folder of them (default: the native mods installed and turned on in the instance). Server exports also read wasm internals declarations from .hmod packages directly in this folder
-- `--server-output`: Export mode: build a standalone dedicated-server engine into this folder instead of an instance's build. Needs a mod FOLDER; no instance is read or changed, and no launcher config is written
+- `--server-output`: Export a standalone dedicated server from FOLDER. Approval stays with the launcher and does not travel with the export
 - `--allow-jar-downloads`: Allow exact-hash jar downloads into the local cache for the server export; jar bytes are never included in the exported folder
 - `--instance`: The instance whose installed native mods to build, and which then plays the build (default: the selected one)
 - `--version`: The installed version whose game files the build reuses, and whose commit it builds on when no mod pins one (default: the one the instance plays, so a rebuild stays on its Horizon)
 - `--update`: Move to the newest installed release or Nightly instead of the Horizon the instance plays (rebuilds the mods for that pinned SDK)
-- `--trust-native-code`: Allow native code for this install (remembered; revoke in Settings, Storage)
+- `--trust-native-code`: Approve this group of sources and resolved dependencies until they change. Revoke in Settings > Storage
 - `--profile` (optimized): Native mods use the pinned SDK's optimized compilation settings. The game is never rebuilt by a mod build
 - `--back-up-worlds`: When a mod this build can't use was saved into the instance's worlds, back those worlds up (into the game folder's backups/) and build without it. Without this the build stops and names the worlds, leaving the instance as it is
+- `--timings`: Write Cargo's HTML build timing report and print its retained path (registry builds)
+- `--verbose`: Stream filtered compiler and Cargo diagnostics live to stderr
 
 MCP: none: the player's switch.
 
@@ -208,19 +212,9 @@ Renew an account's session now, even when its access token is still fresh.
 
 MCP: `account_refresh`.
 
-## `horizon-launcher account session`
-
-Renew an account's session for a game already running: prints the read-once session file it hands over (`--json`: {"session_file"} or {"authentication"} when it can't).
-
-    horizon-launcher account session <WHO>
-
-- `WHO`
-
-MCP: none: the game's own session handoff.
-
 ## `horizon-launcher account sign-out`
 
-Sign out: the account's tokens leave the keychain (and the secrets file, where it kept them).
+Sign out and remove this account's tokens from the launcher's secrets file on macOS or its credential store on other systems.
 
     horizon-launcher account sign-out <WHO>
 
@@ -240,14 +234,14 @@ MCP: `account_select`.
 
 ## `horizon-launcher settings`
 
-Show the launcher's settings, or set one (the Settings page): selected-version TAG (use this version for the selected Horizon instance), game-architecture auto|x64|arm64, minecraft-dir PATH, server-dir PATH ("default" resets a folder), install-new-versions on|off, prune-old-versions on|off (delete old versions after an install, keeping the ones instances use and the newest few), keep-versions N (how many of the newest to keep; "default" is 2), opening-animation on|off, proxy http://host:port|socks5://host:port ("default" removes it), while-playing stay|minimize|hide (what the window does while the game runs), language system|en|fr|ru|de|zh|es|uk|pl (the window's language; system follows the computer's), accent violet|blue|teal|green|amber|red|pink|#rrggbb|DEGREES (a named accent, any colour, or any hue), background PATH (a picture behind Home; "default" shows Horizon's landscape), cache-limit-gib N (managed cache limit in GiB: 10, 25 (default), 50, 100; 0 disables automatic cleanup).
+Show the launcher's settings, or set one (the Settings page): selected-version TAG (use this version for the selected Horizon instance), game-architecture auto|x64|arm64, minecraft-dir PATH, server-dir PATH ("default" resets a folder), install-new-versions on|off, prune-old-versions on|off (delete old versions after an install, keeping the ones instances use and the newest few), keep-versions N (how many of the newest to keep; "default" is 2), proxy http://host:port|socks5://host:port ("default" removes it), custom-cert-path PATH|default (a PEM or DER certificate; "default" removes it), while-playing stay|minimize|hide (what the window does while the game runs), language system|en|fr|ru|de|zh|es|uk|pl (the window's language; system follows the computer's), accent violet|blue|teal|green|amber|red|pink|#rrggbb|DEGREES (a named accent, any colour, or any hue), background PATH (a picture behind Home; "default" shows Horizon's landscape), cache-limit-gib N (managed cache limit in GiB: 10, 25 (default), 50, 100; 0 disables automatic cleanup).
 
     horizon-launcher settings [KEY] [VALUE]
 
-- `KEY` (selected-version, minecraft-dir, server-dir, install-new-versions, prune-old-versions, keep-versions, opening-animation, game-architecture, proxy, while-playing, language, accent, background, cache-limit-gib)
+- `KEY` (selected-version, minecraft-dir, server-dir, install-new-versions, prune-old-versions, keep-versions, game-architecture, proxy, custom-cert-path, while-playing, language, accent, background, cache-limit-gib)
 - `VALUE`: The new value (with KEY)
 
-MCP: `settings`.
+MCP: `settings`, needs `confirm: true` to change `proxy`, `custom-cert-path`, `minecraft-dir`, `server-dir`.
 
 ## `horizon-launcher game-args`
 
@@ -281,12 +275,13 @@ MCP: `unshare_log`, needs `confirm: true`.
 
 ## `horizon-launcher logs`
 
-Print the end of the game's log (logs/latest.log in the game folder), or its newest crash report.
+Print the end of the game's log (logs/latest.log in the game folder), its newest crash report, or the launcher's local log.
 
     horizon-launcher logs
 
-- `--lines`: How many lines of latest.log
+- `--lines`: How many lines of the log
 - `--crash`: The newest crash report instead
+- `--launcher`: The scrubbed launcher log instead
 
 MCP: `logs`.
 
@@ -317,6 +312,16 @@ Linux: put Horizon in the applications menu (an entry and the icon, under $XDG_D
 - `--remove`: Remove the entry and the icon, and stop adding them back
 
 MCP: `desktop_entry`.
+
+## `horizon-launcher cli-path`
+
+macOS: put the launcher's command line tool on your PATH (a link in ~/.local/bin and one line in your shell's startup file), or take it off with --remove.
+
+    horizon-launcher cli-path
+
+- `--remove`: Remove the link and the PATH line, and stop adding them back
+
+MCP: none: it writes the player's shell profile.
 
 ## `horizon-launcher bug-report`
 
@@ -478,13 +483,21 @@ MCP: `instance_rename`.
 
 ## `horizon-launcher instance delete`
 
-Delete an instance: its folder (worlds, options, packs) goes to the Trash, where you can get it back. Horizon's own instance stays.
+Delete an instance: its folder (worlds, options, packs) goes to the Trash, where you can get it back. Horizon's own instance is only taken off the list, once you have another: its worlds stay on disk, and `instance restore` brings it back.
 
     horizon-launcher instance delete <INSTANCE>
 
 - `INSTANCE`
 
-MCP: `instance_delete`.
+MCP: `instance_delete`, needs `confirm: true`.
+
+## `horizon-launcher instance restore`
+
+Put Horizon's own instance back on the list after it was removed, with its worlds, version, name and launch options.
+
+    horizon-launcher instance restore
+
+MCP: `instance_restore`.
 
 ## `horizon-launcher instance icon`
 
@@ -526,12 +539,13 @@ Keep an instance on one installed Horizon version, or "latest" to follow updates
 
 - `INSTANCE`
 - `VERSION`
+- `--without-failed`: With "latest": when a mod's version that fits the new build can't be installed, go on without that mod instead of staying
 
 MCP: `instance_version`.
 
 ## `horizon-launcher instance export`
 
-Export an instance (or a port) to share: its settings, packs, Horizon mods and the worlds named, as a .mrpack (resource packs from Modrinth listed by download) or a zip. Never logs, screenshots or account data; worlds go without their per-player files.
+Export an instance (or a port) to share: its settings, packs, Horizon mods and the worlds named, as a .mrpack (resource packs from Modrinth listed by download) or a zip. Never logs, screenshots or account data; worlds go without their per-player files. The saved Multiplayer server list, including its addresses, is also included.
 
     horizon-launcher instance export [INSTANCE]
 
@@ -877,7 +891,7 @@ MCP: `mods_list`.
 
 ## `horizon-launcher mods search`
 
-Search for packs Horizon loads, or for what a Java instance runs (made for its Minecraft version and loader).
+Search for packs Horizon loads, or for what a Java instance runs (made for its Minecraft version and loader). On Modrinth, '#slug' or '#id' finds that one project, unlisted ones too.
 
     horizon-launcher mods search [TEXT]...
 
@@ -911,6 +925,7 @@ Install a pack and what it needs into an instance, by its id or slug (checksums 
 - `--world`: Install the project's data pack into this world of the instance (its name or folder)
 - `--instance`: The instance (default: the selected one)
 - `--everything`: Allow a version made for another Minecraft version
+- `--go-back`: Allow replacing an installed mod of Horizon's registry by an older version, when only that one fits this Horizon version (worlds can lose what the newer one added)
 - `--source` (modrinth, curseforge, horizon)
 
 MCP: `mods_install`.
@@ -1058,7 +1073,7 @@ Run a horizon-server command on a server, for example: servers run "My server" -
 - `SERVER`: The server's name or folder
 - `ARGS`
 
-MCP: `servers_run`.
+MCP: `servers_run`, needs `confirm: true` unless it runs `status`, `players`, `backups`, `logs`.
 
 ## `horizon-launcher servers forget`
 

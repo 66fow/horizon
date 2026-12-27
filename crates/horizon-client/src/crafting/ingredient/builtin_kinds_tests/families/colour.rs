@@ -1,5 +1,20 @@
 use super::*;
 
+#[track_caller]
+fn assert_no_match_allocations(
+    ingredient: &Ingredient,
+    context: &horizon_world::native_load_context::LoopContext,
+    stack: &ItemStack,
+) {
+    let (_, allocations) = horizon_threads::allocation_probe::measure(|| {
+        for _ in 0..100 {
+            assert!(ingredient.test_in(context, std::hint::black_box(stack)));
+        }
+    });
+    assert_eq!(allocations.calls, 0, "{allocations:?}");
+    assert_eq!(allocations.bytes, 0);
+}
+
 #[test]
 fn components_dyed_color_decodes_rgb_forms_and_matches_borrowed_values() {
     let mut items = Items::empty();
@@ -200,13 +215,7 @@ fn dye_components_compile_recipes_match_live_values_and_preserve_defaults() {
         Some(&Tag::String("red".into()))
     );
     assert!(ingredient.test_in(&context, &stack));
-    let (_, allocations) = horizon_threads::allocation_probe::measure(|| {
-        for _ in 0..100 {
-            assert!(ingredient.test_in(&context, std::hint::black_box(&stack)));
-        }
-    });
-    assert_eq!(allocations.calls, 0, "{allocations:?}");
-    assert_eq!(allocations.bytes, 0);
+    assert_no_match_allocations(&ingredient, &context, &stack);
     for value in [
         Tag::String("blue".into()),
         Tag::String("RED".into()),
@@ -237,23 +246,17 @@ fn dye_components_compile_recipes_match_live_values_and_preserve_defaults() {
     assert!(stone_absent.test_in(&context, &ItemStack::new("minecraft:stone", 1)));
 }
 
-#[test]
-fn malformed_dye_payloads_reject_whole_recipes_with_component_errors() {
+fn assert_color_recipe_rejected(
+    component: &str,
+    item: &str,
+    recipe: &str,
+    values: impl IntoIterator<Item = serde_json::Value>,
+) {
     let items = Items::empty();
     let load = load();
     let root = tempfile::tempdir().unwrap();
-    for value in [
-        serde_json::json!("RED"),
-        serde_json::json!("silver"),
-        serde_json::json!("minecraft:red"),
-        serde_json::json!(14),
-        serde_json::json!(true),
-        serde_json::json!(false),
-        serde_json::Value::Null,
-        serde_json::json!({}),
-        serde_json::json!([]),
-    ] {
-        let patch = serde_json::json!({"minecraft:dye":value});
+    for value in values {
+        let patch = serde_json::json!({(component):value});
         if !value.is_null() {
             let rule = IngredientRule::Components {
                 patch: crate::json_nbt::json_to_compound(patch.as_object().unwrap()).unwrap(),
@@ -261,10 +264,13 @@ fn malformed_dye_payloads_reject_whole_recipes_with_component_errors() {
                 strict: false,
             };
             let error = components::validate(&rule, &items).unwrap_err();
-            assert!(error.contains("component minecraft:dye:"), "{error}");
+            assert!(
+                error.contains(&format!("component {component}:")),
+                "{error}"
+            );
         }
         let ingredient = serde_json::json!({
-            "type":"neoforge:components", "items":"minecraft:red_dye", "components":patch
+            "type":"neoforge:components", "items":item, "components":patch
         });
         assert!(Ingredient::parse(&ingredient, &items).is_none());
         let recipes = crate::crafting::Recipes::from_sources(
@@ -272,7 +278,7 @@ fn malformed_dye_payloads_reject_whole_recipes_with_component_errors() {
             &items,
             &horizon_world::loot::PackOverlay::NONE,
             vec![(
-                "fixture:invalid_dye".into(),
+                recipe.into(),
                 serde_json::json!({
                     "type":"minecraft:crafting_shapeless", "ingredients":[ingredient],
                     "result":{"id":"minecraft:diamond"}
@@ -284,6 +290,97 @@ fn malformed_dye_payloads_reject_whole_recipes_with_component_errors() {
         assert!(recipes.crafting.is_empty());
         assert!(recipes.by_type.values().all(|recipes| recipes.is_empty()));
     }
+}
+
+fn assert_valid_sibling_survives(
+    component: &str,
+    item: &str,
+    recipe: &str,
+    sibling: &str,
+    values: impl IntoIterator<Item = serde_json::Value>,
+) {
+    let items = Items::empty();
+    let load = load();
+    let root = tempfile::tempdir().unwrap();
+    let context = load.loop_context(LoopSide::Server, []);
+    for value in [Tag::Byte(0), Tag::End, Tag::List(vec![])] {
+        let rule = IngredientRule::Components {
+            patch: horizon_core::nbt::Compound::from([(component.into(), value)]),
+            removed: vec![],
+            strict: false,
+        };
+        let error = components::validate(&rule, &items).unwrap_err();
+        assert!(error.contains(component), "{error}");
+    }
+    for value in values {
+        let patch = serde_json::json!({(component):value});
+        let ingredient = serde_json::json!({
+            "type":"neoforge:components", "items":item, "components":patch
+        });
+        let error = components::validate_recipe_components(&ingredient, &items).unwrap_err();
+        assert!(error.contains(component), "{error}");
+        assert!(Ingredient::parse(&ingredient, &items).is_none());
+        let recipes = crate::crafting::Recipes::from_sources(
+            root.path(),
+            &items,
+            &horizon_world::loot::PackOverlay::NONE,
+            vec![
+                (
+                    recipe.into(),
+                    serde_json::json!({
+                        "type":"minecraft:crafting_shapeless", "ingredients":[ingredient],
+                        "result":{"id":"minecraft:diamond"}
+                    }),
+                ),
+                (
+                    "fixture:valid_sibling".into(),
+                    serde_json::json!({
+                        "type":"minecraft:crafting_shapeless", "ingredients":[sibling],
+                        "result":{"id":"minecraft:diamond"}
+                    }),
+                ),
+            ],
+            &load,
+        )
+        .unwrap();
+        assert_eq!(recipes.crafting.len(), 1);
+        assert!(recipes.recipe_matches(
+            &context,
+            "fixture:valid_sibling",
+            &[Some(ItemStack::new(sibling, 1))],
+            1
+        ));
+        assert!(
+            recipes
+                .craft(&context, &[Some(ItemStack::new(sibling, 1))], 1)
+                .is_some()
+        );
+        assert!(
+            recipes
+                .craft(&context, &[Some(ItemStack::new(item, 1))], 1)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn malformed_dye_payloads_reject_whole_recipes_with_component_errors() {
+    assert_color_recipe_rejected(
+        "minecraft:dye",
+        "minecraft:red_dye",
+        "fixture:invalid_dye",
+        [
+            serde_json::json!("RED"),
+            serde_json::json!("silver"),
+            serde_json::json!("minecraft:red"),
+            serde_json::json!(14),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ],
+    );
 }
 
 #[test]
@@ -336,13 +433,7 @@ fn sheep_color_components_compile_recipes_and_match_live_values() {
     assert!(ingredient.test_in(&context, &stack));
     assert!(!absent.test_in(&context, &stack));
     assert!(recipes.craft(&context, &[Some(stack.clone())], 1).is_some());
-    let (_, allocations) = horizon_threads::allocation_probe::measure(|| {
-        for _ in 0..100 {
-            assert!(ingredient.test_in(&context, std::hint::black_box(&stack)));
-        }
-    });
-    assert_eq!(allocations.calls, 0, "{allocations:?}");
-    assert_eq!(allocations.bytes, 0);
+    assert_no_match_allocations(&ingredient, &context, &stack);
     stack
         .data_mut()
         .set_loot_component("minecraft:custom_data", &Some(Tag::Int(1)));
@@ -417,82 +508,23 @@ fn sheep_color_components_compile_recipes_and_match_live_values() {
 
 #[test]
 fn malformed_sheep_color_payloads_reject_whole_recipes_with_component_errors() {
-    let items = Items::empty();
-    let load = load();
-    let root = tempfile::tempdir().unwrap();
-    let context = load.loop_context(LoopSide::Server, []);
-    for value in [Tag::Byte(0), Tag::End, Tag::List(vec![])] {
-        let rule = IngredientRule::Components {
-            patch: horizon_core::nbt::Compound::from([("minecraft:sheep/color".into(), value)]),
-            removed: vec![],
-            strict: false,
-        };
-        let error = components::validate(&rule, &items).unwrap_err();
-        assert!(error.contains("minecraft:sheep/color"), "{error}");
-    }
-    for value in [
-        serde_json::json!("LIGHT_BLUE"),
-        serde_json::json!("silver"),
-        serde_json::json!("minecraft:light_blue"),
-        serde_json::json!(3),
-        serde_json::json!(true),
-        serde_json::json!(false),
-        serde_json::json!(null),
-        serde_json::json!({}),
-        serde_json::json!([]),
-    ] {
-        let patch = serde_json::json!({"minecraft:sheep/color":value});
-        let ingredient = serde_json::json!({
-            "type":"neoforge:components", "items":"minecraft:sheep_spawn_egg", "components":patch
-        });
-        let error = components::validate_recipe_components(&ingredient, &items).unwrap_err();
-        assert!(error.contains("minecraft:sheep/color"), "{error}");
-        assert!(Ingredient::parse(&ingredient, &items).is_none());
-        let recipes = crate::crafting::Recipes::from_sources(
-            root.path(),
-            &items,
-            &horizon_world::loot::PackOverlay::NONE,
-            vec![
-                (
-                    "fixture:invalid_sheep_color".into(),
-                    serde_json::json!({
-                        "type":"minecraft:crafting_shapeless", "ingredients":[ingredient],
-                        "result":{"id":"minecraft:diamond"}
-                    }),
-                ),
-                (
-                    "fixture:valid_sibling".into(),
-                    serde_json::json!({
-                        "type":"minecraft:crafting_shapeless", "ingredients":["minecraft:stick"],
-                        "result":{"id":"minecraft:diamond"}
-                    }),
-                ),
-            ],
-            &load,
-        )
-        .unwrap();
-        assert_eq!(recipes.crafting.len(), 1);
-        assert!(recipes.recipe_matches(
-            &context,
-            "fixture:valid_sibling",
-            &[Some(ItemStack::new("minecraft:stick", 1))],
-            1
-        ));
-        assert!(
-            recipes
-                .craft(&context, &[Some(ItemStack::new("minecraft:stick", 1))], 1)
-                .is_some()
-        );
-        assert!(
-            recipes
-                .craft(
-                    &context,
-                    &[Some(ItemStack::new("minecraft:sheep_spawn_egg", 1))],
-                    1
-                )
-                .is_none()
-        );
-    }
+    assert_valid_sibling_survives(
+        "minecraft:sheep/color",
+        "minecraft:sheep_spawn_egg",
+        "fixture:invalid_sheep_color",
+        "minecraft:stick",
+        [
+            serde_json::json!("LIGHT_BLUE"),
+            serde_json::json!("silver"),
+            serde_json::json!("minecraft:light_blue"),
+            serde_json::json!(3),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ],
+    );
 }
 
 #[test]
@@ -591,13 +623,7 @@ fn shulker_color_components_compile_match_and_distinguish_absence_from_defaults(
                     .is_some()
             );
         }
-        let (_, allocations) = horizon_threads::allocation_probe::measure(|| {
-            for _ in 0..100 {
-                assert!(ingredient.test_in(&context, std::hint::black_box(&stack)));
-            }
-        });
-        assert_eq!(allocations.calls, 0, "{allocations:?}");
-        assert_eq!(allocations.bytes, 0);
+        assert_no_match_allocations(&ingredient, &context, &stack);
         stack
             .data_mut()
             .set_loot_component("minecraft:repair_cost", &Some(Tag::Int(1)));
@@ -642,88 +668,29 @@ fn shulker_color_components_compile_match_and_distinguish_absence_from_defaults(
 
 #[test]
 fn malformed_shulker_color_payloads_omit_recipes_with_component_errors() {
-    let items = Items::empty();
-    let load = load();
-    let root = tempfile::tempdir().unwrap();
-    let context = load.loop_context(LoopSide::Server, []);
-    for value in [Tag::Byte(0), Tag::End, Tag::List(vec![])] {
-        let rule = IngredientRule::Components {
-            patch: horizon_core::nbt::Compound::from([("minecraft:shulker/color".into(), value)]),
-            removed: vec![],
-            strict: false,
-        };
-        let error = components::validate(&rule, &items).unwrap_err();
-        assert!(error.contains("minecraft:shulker/color"), "{error}");
-    }
-    for value in [
-        serde_json::json!("PURPLE"),
-        serde_json::json!("silver"),
-        serde_json::json!("minecraft:purple"),
-        serde_json::json!(" purple"),
-        serde_json::json!(""),
-        serde_json::json!(-1),
-        serde_json::json!(0),
-        serde_json::json!(10),
-        serde_json::json!(15),
-        serde_json::json!(16),
-        serde_json::json!(true),
-        serde_json::json!(false),
-        serde_json::json!(null),
-        serde_json::json!({}),
-        serde_json::json!([]),
-    ] {
-        let patch = serde_json::json!({"minecraft:shulker/color":value});
-        let source = serde_json::json!({
-            "type":"neoforge:components", "items":"minecraft:shulker_spawn_egg", "components":patch
-        });
-        let error = components::validate_recipe_components(&source, &items).unwrap_err();
-        assert!(error.contains("minecraft:shulker/color"), "{error}");
-        assert!(Ingredient::parse(&source, &items).is_none());
-        let recipes = crate::crafting::Recipes::from_sources(
-            root.path(),
-            &items,
-            &horizon_world::loot::PackOverlay::NONE,
-            vec![
-                (
-                    "fixture:invalid_shulker_color".into(),
-                    serde_json::json!({
-                        "type":"minecraft:crafting_shapeless", "ingredients":[source],
-                        "result":{"id":"minecraft:diamond"}
-                    }),
-                ),
-                (
-                    "fixture:valid_sibling".into(),
-                    serde_json::json!({
-                        "type":"minecraft:crafting_shapeless", "ingredients":["minecraft:stick"],
-                        "result":{"id":"minecraft:diamond"}
-                    }),
-                ),
-            ],
-            &load,
-        )
-        .unwrap();
-        assert_eq!(recipes.crafting.len(), 1);
-        assert!(recipes.recipe_matches(
-            &context,
-            "fixture:valid_sibling",
-            &[Some(ItemStack::new("minecraft:stick", 1))],
-            1
-        ));
-        assert!(
-            recipes
-                .craft(&context, &[Some(ItemStack::new("minecraft:stick", 1))], 1)
-                .is_some()
-        );
-        assert!(
-            recipes
-                .craft(
-                    &context,
-                    &[Some(ItemStack::new("minecraft:shulker_spawn_egg", 1))],
-                    1
-                )
-                .is_none()
-        );
-    }
+    assert_valid_sibling_survives(
+        "minecraft:shulker/color",
+        "minecraft:shulker_spawn_egg",
+        "fixture:invalid_shulker_color",
+        "minecraft:stick",
+        [
+            serde_json::json!("PURPLE"),
+            serde_json::json!("silver"),
+            serde_json::json!("minecraft:purple"),
+            serde_json::json!(" purple"),
+            serde_json::json!(""),
+            serde_json::json!(-1),
+            serde_json::json!(0),
+            serde_json::json!(10),
+            serde_json::json!(15),
+            serde_json::json!(16),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ],
+    );
     for value in [
         Tag::End,
         Tag::String(horizon_core::nbt::JavaString(vec![0xd800])),
@@ -817,13 +784,7 @@ fn cat_collar_components_compile_recipes_match_live_values_and_preserve_defaults
         );
         assert!(ingredient.test_in(&context, &stack));
         assert!(recipes.craft(&context, &[Some(stack.clone())], 1).is_some());
-        let (_, allocations) = horizon_threads::allocation_probe::measure(|| {
-            for _ in 0..100 {
-                assert!(ingredient.test_in(&context, std::hint::black_box(&stack)));
-            }
-        });
-        assert_eq!(allocations.calls, 0, "{allocations:?}");
-        assert_eq!(allocations.bytes, 0);
+        assert_no_match_allocations(&ingredient, &context, &stack);
         let other_color = if color == "red" { "blue" } else { "red" };
         for value in [
             Tag::String(other_color.into()),
@@ -916,81 +877,26 @@ fn cat_collar_components_compile_recipes_match_live_values_and_preserve_defaults
 
 #[test]
 fn malformed_cat_collar_payloads_reject_whole_recipes_with_component_errors() {
-    let items = Items::empty();
-    let load = load();
-    let root = tempfile::tempdir().unwrap();
-    let context = load.loop_context(LoopSide::Server, []);
-    for value in [Tag::Byte(0), Tag::End, Tag::List(vec![])] {
-        let rule = IngredientRule::Components {
-            patch: horizon_core::nbt::Compound::from([("minecraft:cat/collar".into(), value)]),
-            removed: vec![],
-            strict: false,
-        };
-        let error = components::validate(&rule, &items).unwrap_err();
-        assert!(error.contains("minecraft:cat/collar"), "{error}");
-    }
-    for value in [
-        serde_json::json!("RED"),
-        serde_json::json!("silver"),
-        serde_json::json!("minecraft:red"),
-        serde_json::json!("light blue"),
-        serde_json::json!(""),
-        serde_json::json!(14),
-        serde_json::json!(14.0),
-        serde_json::json!(true),
-        serde_json::json!(false),
-        serde_json::json!(null),
-        serde_json::json!({}),
-        serde_json::json!([]),
-    ] {
-        let patch = serde_json::json!({"minecraft:cat/collar":value});
-        let ingredient = serde_json::json!({
-            "type":"neoforge:components", "items":"minecraft:stick", "components":patch
-        });
-        let error = components::validate_recipe_components(&ingredient, &items).unwrap_err();
-        assert!(error.contains("minecraft:cat/collar"), "{error}");
-        assert!(Ingredient::parse(&ingredient, &items).is_none());
-        let recipes = crate::crafting::Recipes::from_sources(
-            root.path(),
-            &items,
-            &horizon_world::loot::PackOverlay::NONE,
-            vec![
-                (
-                    "fixture:invalid_cat_collar".into(),
-                    serde_json::json!({
-                        "type":"minecraft:crafting_shapeless", "ingredients":[ingredient],
-                        "result":{"id":"minecraft:diamond"}
-                    }),
-                ),
-                (
-                    "fixture:valid_sibling".into(),
-                    serde_json::json!({
-                        "type":"minecraft:crafting_shapeless", "ingredients":["minecraft:paper"],
-                        "result":{"id":"minecraft:diamond"}
-                    }),
-                ),
-            ],
-            &load,
-        )
-        .unwrap();
-        assert_eq!(recipes.crafting.len(), 1);
-        assert!(recipes.recipe_matches(
-            &context,
-            "fixture:valid_sibling",
-            &[Some(ItemStack::new("minecraft:paper", 1))],
-            1
-        ));
-        assert!(
-            recipes
-                .craft(&context, &[Some(ItemStack::new("minecraft:paper", 1))], 1)
-                .is_some()
-        );
-        assert!(
-            recipes
-                .craft(&context, &[Some(ItemStack::new("minecraft:stick", 1))], 1)
-                .is_none()
-        );
-    }
+    assert_valid_sibling_survives(
+        "minecraft:cat/collar",
+        "minecraft:stick",
+        "fixture:invalid_cat_collar",
+        "minecraft:paper",
+        [
+            serde_json::json!("RED"),
+            serde_json::json!("silver"),
+            serde_json::json!("minecraft:red"),
+            serde_json::json!("light blue"),
+            serde_json::json!(""),
+            serde_json::json!(14),
+            serde_json::json!(14.0),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ],
+    );
 }
 
 #[test]
@@ -1049,13 +955,7 @@ fn wolf_collar_components_compile_recipes_match_live_values_and_preserve_default
         Some(&Tag::String("red".into()))
     );
     assert!(ingredient.test_in(&context, &stack));
-    let (_, allocations) = horizon_threads::allocation_probe::measure(|| {
-        for _ in 0..100 {
-            assert!(ingredient.test_in(&context, std::hint::black_box(&stack)));
-        }
-    });
-    assert_eq!(allocations.calls, 0, "{allocations:?}");
-    assert_eq!(allocations.bytes, 0);
+    assert_no_match_allocations(&ingredient, &context, &stack);
     stack
         .data_mut()
         .set_loot_component("minecraft:repair_cost", &Some(Tag::Int(1)));
@@ -1134,85 +1034,26 @@ fn wolf_collar_components_compile_recipes_match_live_values_and_preserve_default
 
 #[test]
 fn malformed_wolf_collar_payloads_reject_whole_recipes_with_component_errors() {
-    let items = Items::empty();
-    let load = load();
-    let root = tempfile::tempdir().unwrap();
-    let context = load.loop_context(LoopSide::Server, []);
-    for value in [Tag::Byte(0), Tag::End, Tag::List(vec![])] {
-        let rule = IngredientRule::Components {
-            patch: horizon_core::nbt::Compound::from([("minecraft:wolf/collar".into(), value)]),
-            removed: vec![],
-            strict: false,
-        };
-        let error = components::validate(&rule, &items).unwrap_err();
-        assert!(error.contains("minecraft:wolf/collar"), "{error}");
-    }
-    for value in [
-        serde_json::json!("RED"),
-        serde_json::json!("silver"),
-        serde_json::json!("minecraft:red"),
-        serde_json::json!("light blue"),
-        serde_json::json!(""),
-        serde_json::json!(14),
-        serde_json::json!(14.0),
-        serde_json::json!(true),
-        serde_json::json!(false),
-        serde_json::json!(null),
-        serde_json::json!({}),
-        serde_json::json!([]),
-    ] {
-        let patch = serde_json::json!({"minecraft:wolf/collar":value});
-        let ingredient = serde_json::json!({
-            "type":"neoforge:components", "items":"minecraft:wolf_spawn_egg", "components":patch
-        });
-        let error = components::validate_recipe_components(&ingredient, &items).unwrap_err();
-        assert!(error.contains("minecraft:wolf/collar"), "{error}");
-        assert!(Ingredient::parse(&ingredient, &items).is_none());
-        let recipes = crate::crafting::Recipes::from_sources(
-            root.path(),
-            &items,
-            &horizon_world::loot::PackOverlay::NONE,
-            vec![
-                (
-                    "fixture:invalid_wolf_collar".into(),
-                    serde_json::json!({
-                        "type":"minecraft:crafting_shapeless", "ingredients":[ingredient],
-                        "result":{"id":"minecraft:diamond"}
-                    }),
-                ),
-                (
-                    "fixture:valid_sibling".into(),
-                    serde_json::json!({
-                        "type":"minecraft:crafting_shapeless", "ingredients":["minecraft:paper"],
-                        "result":{"id":"minecraft:diamond"}
-                    }),
-                ),
-            ],
-            &load,
-        )
-        .unwrap();
-        assert_eq!(recipes.crafting.len(), 1);
-        assert!(recipes.recipe_matches(
-            &context,
-            "fixture:valid_sibling",
-            &[Some(ItemStack::new("minecraft:paper", 1))],
-            1
-        ));
-        assert!(
-            recipes
-                .craft(&context, &[Some(ItemStack::new("minecraft:paper", 1))], 1)
-                .is_some()
-        );
-        assert!(
-            recipes
-                .craft(
-                    &context,
-                    &[Some(ItemStack::new("minecraft:wolf_spawn_egg", 1))],
-                    1
-                )
-                .is_none()
-        );
-    }
+    assert_valid_sibling_survives(
+        "minecraft:wolf/collar",
+        "minecraft:wolf_spawn_egg",
+        "fixture:invalid_wolf_collar",
+        "minecraft:paper",
+        [
+            serde_json::json!("RED"),
+            serde_json::json!("silver"),
+            serde_json::json!("minecraft:red"),
+            serde_json::json!("light blue"),
+            serde_json::json!(""),
+            serde_json::json!(14),
+            serde_json::json!(14.0),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ],
+    );
 }
 
 #[test]
@@ -1284,13 +1125,7 @@ fn cushion_color_components_compile_recipes_and_match_live_defaults() {
             Some(&Tag::String(color.into()))
         );
         assert!(ingredient.test_in(&context, &stack));
-        let (_, allocations) = horizon_threads::allocation_probe::measure(|| {
-            for _ in 0..100 {
-                assert!(ingredient.test_in(&context, std::hint::black_box(&stack)));
-            }
-        });
-        assert_eq!(allocations.calls, 0, "{allocations:?}");
-        assert_eq!(allocations.bytes, 0);
+        assert_no_match_allocations(&ingredient, &context, &stack);
         stack
             .data_mut()
             .set_loot_component("minecraft:repair_cost", &Some(Tag::Int(1)));
@@ -1360,52 +1195,22 @@ fn cushion_color_components_compile_recipes_and_match_live_defaults() {
 
 #[test]
 fn malformed_cushion_color_payloads_reject_whole_recipes_with_component_errors() {
-    let items = Items::empty();
-    let load = load();
-    let root = tempfile::tempdir().unwrap();
-    for value in [
-        serde_json::json!("RED"),
-        serde_json::json!("silver"),
-        serde_json::json!("minecraft:red"),
-        serde_json::json!(" red"),
-        serde_json::json!(""),
-        serde_json::json!(14),
-        serde_json::json!(true),
-        serde_json::json!({}),
-        serde_json::json!([]),
-    ] {
-        let patch = serde_json::json!({"minecraft:cushion/color":value});
-        let rule = IngredientRule::Components {
-            patch: crate::json_nbt::json_to_compound(patch.as_object().unwrap()).unwrap(),
-            removed: vec![],
-            strict: false,
-        };
-        let error = components::validate(&rule, &items).unwrap_err();
-        assert!(
-            error.contains("component minecraft:cushion/color:"),
-            "{error}"
-        );
-        let ingredient = serde_json::json!({
-            "type":"neoforge:components", "items":"minecraft:red_cushion", "components":patch
-        });
-        assert!(Ingredient::parse(&ingredient, &items).is_none());
-        let recipes = crate::crafting::Recipes::from_sources(
-            root.path(),
-            &items,
-            &horizon_world::loot::PackOverlay::NONE,
-            vec![(
-                "fixture:invalid_cushion_color".into(),
-                serde_json::json!({
-                    "type":"minecraft:crafting_shapeless", "ingredients":[ingredient],
-                    "result":{"id":"minecraft:diamond"}
-                }),
-            )],
-            &load,
-        )
-        .unwrap();
-        assert!(recipes.crafting.is_empty());
-        assert!(recipes.by_type.values().all(|recipes| recipes.is_empty()));
-    }
+    assert_color_recipe_rejected(
+        "minecraft:cushion/color",
+        "minecraft:red_cushion",
+        "fixture:invalid_cushion_color",
+        [
+            serde_json::json!("RED"),
+            serde_json::json!("silver"),
+            serde_json::json!("minecraft:red"),
+            serde_json::json!(" red"),
+            serde_json::json!(""),
+            serde_json::json!(14),
+            serde_json::json!(true),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ],
+    );
 }
 
 #[test]
@@ -1478,13 +1283,7 @@ fn tropical_fish_base_color_recipes_match_independent_colors_and_defaults() {
         );
         assert!(ingredient.test_in(&context, &stack));
         assert!(recipes.craft(&context, &[Some(stack.clone())], 1).is_some());
-        let (_, allocations) = horizon_threads::allocation_probe::measure(|| {
-            for _ in 0..100 {
-                assert!(ingredient.test_in(&context, std::hint::black_box(&stack)));
-            }
-        });
-        assert_eq!(allocations.calls, 0, "{allocations:?}");
-        assert_eq!(allocations.bytes, 0);
+        assert_no_match_allocations(&ingredient, &context, &stack);
         for value in [Tag::String("LIGHT_BLUE".into()), Tag::Int(3)] {
             stack
                 .data_mut()
@@ -1561,52 +1360,21 @@ fn tropical_fish_base_color_recipes_match_independent_colors_and_defaults() {
 
 #[test]
 fn malformed_tropical_fish_base_colors_omit_recipes_with_component_errors() {
-    let items = Items::empty();
-    let load = load();
-    let root = tempfile::tempdir().unwrap();
-    for value in [
-        serde_json::json!("LIGHT_BLUE"),
-        serde_json::json!("silver"),
-        serde_json::json!("minecraft:light_blue"),
-        serde_json::json!(3),
-        serde_json::json!(3.0),
-        serde_json::json!(true),
-        serde_json::json!({}),
-        serde_json::json!([]),
-    ] {
-        let patch = serde_json::json!({"minecraft:tropical_fish/base_color":value});
-        let rule = IngredientRule::Components {
-            patch: crate::json_nbt::json_to_compound(patch.as_object().unwrap()).unwrap(),
-            removed: vec![],
-            strict: false,
-        };
-        let error = components::validate(&rule, &items).unwrap_err();
-        assert!(
-            error.contains("component minecraft:tropical_fish/base_color:"),
-            "{error}"
-        );
-        let source = serde_json::json!({
-            "type":"neoforge:components", "items":"minecraft:tropical_fish_bucket",
-            "components":patch
-        });
-        assert!(Ingredient::parse(&source, &items).is_none());
-        let recipes = crate::crafting::Recipes::from_sources(
-            root.path(),
-            &items,
-            &horizon_world::loot::PackOverlay::NONE,
-            vec![(
-                "fixture:invalid_tropical_fish_base_color".into(),
-                serde_json::json!({
-                    "type":"minecraft:crafting_shapeless", "ingredients":[source],
-                    "result":{"id":"minecraft:diamond"}
-                }),
-            )],
-            &load,
-        )
-        .unwrap();
-        assert!(recipes.crafting.is_empty());
-        assert!(recipes.by_type.values().all(|recipes| recipes.is_empty()));
-    }
+    assert_color_recipe_rejected(
+        "minecraft:tropical_fish/base_color",
+        "minecraft:tropical_fish_bucket",
+        "fixture:invalid_tropical_fish_base_color",
+        [
+            serde_json::json!("LIGHT_BLUE"),
+            serde_json::json!("silver"),
+            serde_json::json!("minecraft:light_blue"),
+            serde_json::json!(3),
+            serde_json::json!(3.0),
+            serde_json::json!(true),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ],
+    );
 }
 
 #[test]
@@ -1696,13 +1464,7 @@ fn tropical_fish_pattern_color_recipes_match_defaults_removals_and_distinct_fiel
         "unrequested extra components"
     );
     assert!(recipes.craft(&context, &[Some(stack.clone())], 1).is_some());
-    let (_, allocations) = horizon_threads::allocation_probe::measure(|| {
-        for _ in 0..100 {
-            assert!(ingredient.test_in(&context, std::hint::black_box(&stack)));
-        }
-    });
-    assert_eq!(allocations.calls, 0, "{allocations:?}");
-    assert_eq!(allocations.bytes, 0);
+    assert_no_match_allocations(&ingredient, &context, &stack);
     for value in [
         Tag::String("red".into()),
         Tag::String("LIGHT_BLUE".into()),
@@ -1801,51 +1563,20 @@ fn tropical_fish_pattern_color_accepts_all_canonical_names_without_normalizing_c
 
 #[test]
 fn malformed_tropical_fish_pattern_colors_reject_whole_recipes_with_component_errors() {
-    let items = Items::empty();
-    let load = load();
-    let root = tempfile::tempdir().unwrap();
-    for value in [
-        serde_json::json!("LIGHT_BLUE"),
-        serde_json::json!("silver"),
-        serde_json::json!("minecraft:light_blue"),
-        serde_json::json!(""),
-        serde_json::json!(3),
-        serde_json::json!(3.0),
-        serde_json::json!(true),
-        serde_json::json!({}),
-        serde_json::json!([]),
-    ] {
-        let patch = serde_json::json!({"minecraft:tropical_fish/pattern_color":value});
-        let rule = IngredientRule::Components {
-            patch: crate::json_nbt::json_to_compound(patch.as_object().unwrap()).unwrap(),
-            removed: vec![],
-            strict: false,
-        };
-        let error = components::validate(&rule, &items).unwrap_err();
-        assert!(
-            error.contains("component minecraft:tropical_fish/pattern_color:"),
-            "{error}"
-        );
-        let ingredient = serde_json::json!({
-            "type":"neoforge:components", "items":"minecraft:tropical_fish_bucket",
-            "components":patch
-        });
-        assert!(Ingredient::parse(&ingredient, &items).is_none());
-        let recipes = crate::crafting::Recipes::from_sources(
-            root.path(),
-            &items,
-            &horizon_world::loot::PackOverlay::NONE,
-            vec![(
-                "fixture:invalid_tropical_fish_pattern_color".into(),
-                serde_json::json!({
-                    "type":"minecraft:crafting_shapeless", "ingredients":[ingredient],
-                    "result":{"id":"minecraft:diamond"}
-                }),
-            )],
-            &load,
-        )
-        .unwrap();
-        assert!(recipes.crafting.is_empty());
-        assert!(recipes.by_type.values().all(|recipes| recipes.is_empty()));
-    }
+    assert_color_recipe_rejected(
+        "minecraft:tropical_fish/pattern_color",
+        "minecraft:tropical_fish_bucket",
+        "fixture:invalid_tropical_fish_pattern_color",
+        [
+            serde_json::json!("LIGHT_BLUE"),
+            serde_json::json!("silver"),
+            serde_json::json!("minecraft:light_blue"),
+            serde_json::json!(""),
+            serde_json::json!(3),
+            serde_json::json!(3.0),
+            serde_json::json!(true),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ],
+    );
 }

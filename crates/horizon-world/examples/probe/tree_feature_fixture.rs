@@ -26,9 +26,10 @@ use {
         dynamic_support::DynamicSupportWorld,
         fluid::{FluidKind, FluidState, FluidStateTable},
         heightmap::HeightmapType,
-        registry::{BlockRegistry, BlockStateId},
+        registry::{BlockRegistry, BlockStateId, StateSet},
         worldgen::{
             anchor::WorldGenerationContext,
+            biome::BiomeId,
             block_feature::FeatureBlockBindings,
             feature::{FeatureBlocks, FeatureWorld},
             feature_catalog::FeatureCatalog,
@@ -123,7 +124,7 @@ struct World<'a, 'r, W> {
     void_air: BlockStateId,
     height: i32,
     fluids: &'a FluidStateTable,
-    tags: &'a BTreeMap<String, BTreeSet<BlockStateId>>,
+    tags: &'a BTreeMap<String, StateSet>,
     support: &'a BlockSupportRegistry<'r>,
     survival: &'a BlockSurvivalRegistry<'r>,
     collision: &'a BlockCollisionRegistry<'r>,
@@ -135,7 +136,7 @@ struct World<'a, 'r, W> {
     /// under a shape update (VineBlock.updateShape).
     faceless_vine: Option<BlockStateId>,
     /// VegetationBlock obstacles (short grass, fern): air once unsupported.
-    vegetation: BTreeSet<BlockStateId>,
+    vegetation: StateSet,
     air: BlockStateId,
 }
 impl<W: Write> World<'_, '_, W> {
@@ -282,6 +283,19 @@ impl<W: Write> PlacementContext for World<'_, '_, W> {
     fn sea_level(&mut self) -> Result<i32, PlacementQueryError> {
         Ok(63)
     }
+    /// The fixture biome is plains (as in the oracle), which never freezes
+    /// at these heights/brightness, matching Biome.shouldFreeze there.
+    fn biome_identity(&mut self, _position: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
+        Ok(BiomeId(0))
+    }
+    fn biome_should_freeze(
+        &mut self,
+        _biome: BiomeId,
+        _position: [i32; 3],
+        _require_edge: bool,
+    ) -> Result<bool, PlacementQueryError> {
+        Ok(false)
+    }
     fn water_at(&mut self, p: [i32; 3]) -> Result<bool, PlacementQueryError> {
         let fluid = PlacementContext::fluid_state(self, p)?;
         Ok(fluid.kind().mask() & self.water_mask != 0)
@@ -394,7 +408,6 @@ impl<W: Write> PlacementContext for World<'_, '_, W> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fixture<R: RandomSource>(
     f: &Value,
     mut random: R,
@@ -566,7 +579,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             .or_default()
             .push(id);
     }
-    let tag_states: BTreeMap<String, BTreeSet<BlockStateId>> = tags
+    let tag_states: BTreeMap<String, StateSet> = tags
         .tags
         .iter()
         .map(|(name, entries)| {
@@ -607,10 +620,10 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         &fluid_tags.tags,
         // These probes run with no worldgen hooks installed, so no state's parts answer
         // and the ground question changes nothing here.
-        BTreeSet::new(),
+        horizon_world::registry::StateSet::new(),
     )?;
     let chest = registry.default_state("minecraft:chest").unwrap();
-    let vegetation: BTreeSet<BlockStateId> = ["minecraft:short_grass", "minecraft:fern"]
+    let vegetation: StateSet = ["minecraft:short_grass", "minecraft:fern"]
         .iter()
         .filter_map(|n| by_name.get(*n))
         .flatten()

@@ -364,6 +364,14 @@ pub trait LegacyPiece: std::fmt::Debug + Send + Sync {
     fn placed_bounding_box(&self) -> BoundingBox {
         self.bounding_box()
     }
+    /// Whether placement can move this piece's box off `bounding_box()`
+    /// (a shipwreck, ocean ruin or igloo settling on the terrain): its
+    /// handler is fixed when the piece is made, so this never changes.
+    /// Readers that test placed boxes wholesale may skip the scan only
+    /// for pieces that cannot settle.
+    fn settles(&self) -> bool {
+        false
+    }
     /// Cached terrain override for a mod piece; vanilla pieces use their structure's rule.
     fn beardifier(&self) -> Option<horizon_core::density::RigidPiece> {
         None
@@ -519,7 +527,7 @@ impl PieceFrame {
         }
         let mut state = state;
         if self.mirror != Mirror::None {
-            state = c.resources.transforms.mirror(state, self.mirror);
+            state = c.resources.transforms.mirror_at(state, pos, self.mirror);
         }
         if self.rotation != Rotation::None {
             state = c.resources.transforms.rotate_at(state, pos, self.rotation);
@@ -543,7 +551,11 @@ impl PieceFrame {
             < c.world
                 .height(HeightmapType::OceanFloorWg, pos[0], pos[2])?)
     }
-    #[allow(clippy::too_many_arguments)]
+    /// Whether the piece writes at a position now: reading elsewhere gives air, and writing
+    /// there does nothing.
+    pub(super) fn is_placing(&self, c: &PieceContext<'_>, x: i32, y: i32, z: i32) -> bool {
+        c.chunk_box.is_inside(self.world_pos(x, y, z))
+    }
     pub fn generate_box(
         &self,
         c: &mut PieceContext<'_>,
@@ -556,6 +568,9 @@ impl PieceFrame {
         for y in y0..=y1 {
             for x in x0..=x1 {
                 for z in z0..=z1 {
+                    if !self.is_placing(c, x, y, z) {
+                        continue;
+                    }
                     if skip_air {
                         let s = self.get(c, x, y, z)?;
                         if c.is_air(s) {
@@ -595,7 +610,6 @@ impl PieceFrame {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn generate_maybe_box(
         &self,
         c: &mut PieceContext<'_>,
@@ -629,7 +643,6 @@ impl PieceFrame {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn maybe_block(
         &self,
         c: &mut PieceContext<'_>,
@@ -644,7 +657,6 @@ impl PieceFrame {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn upper_half_sphere(
         &self,
         c: &mut PieceContext<'_>,
@@ -719,7 +731,6 @@ impl PieceFrame {
         let pos = self.world_pos(x, y, z);
         create_chest(c, pos, table, None)
     }
-    #[allow(clippy::too_many_arguments)]
     pub fn create_dispenser(
         &self,
         c: &mut PieceContext<'_>,
@@ -939,7 +950,6 @@ pub enum TemplateHandler {
     Plain,
 }
 impl TemplatePiece {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         type_name: &'static str,
         template_name: &str,
@@ -1054,7 +1064,6 @@ fn filter_blocks(
     .unwrap_or(0) as usize;
     template.palettes()[palette]
         .blocks()
-        .iter()
         .filter(|b| {
             let name = resources
                 .registry
@@ -1079,7 +1088,7 @@ fn filter_blocks(
                     state: resources
                         .transforms
                         .rotate_at(b.state, pos, settings.rotation),
-                    nbt: b.nbt.clone(),
+                    nbt: b.nbt.cloned().map(Box::new),
                 })
         })
         .collect()

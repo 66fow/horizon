@@ -232,8 +232,10 @@ def _pattern_regex(pattern: str, *, folder: bool = False) -> re.Pattern:
 
 
 def guarded(path: str, patterns: list[str]) -> bool:
-    p = "/" + path.lstrip("/")
-    for pat in patterns:
+    """Whether CODEOWNERS' `patterns` own `path`, in any case: on Windows and macOS `tools/CI/x.py` and `tools/ci/x.py`
+    are one file, so a second spelling would take the guarded one's place in a checkout."""
+    p = "/" + path.lstrip("/").casefold()
+    for pat in map(str.casefold, patterns):
         if not pat.startswith("/"):
             # A single name (including a trailing directory slash) applies at
             # any depth; a path containing an internal slash is root-relative.
@@ -301,9 +303,10 @@ class Result:
     dry_run: list[dict] | None = None  # the set a dry run builds; the saved set stays
 
 
-def plain(text: str) -> str:
-    """A title fit for a comment or the notes: no mention, no markdown that spans lines."""
-    return text.replace("@", "@\u200b").replace("\n", " ").strip()[:200]
+def plain(text: str, limit: int | None = 200) -> str:
+    """A title fit for a comment or the notes: no mention, no markdown that spans lines, at most `limit` characters
+    (None: no limit, for a line whose untrusted parts were already made plain)."""
+    return text.replace("@", "@\u200b").replace("\n", " ").strip()[:limit]
 
 
 def describe(prs: list[dict], heading: str = "The set") -> str:
@@ -650,12 +653,12 @@ def command() -> None:
         reviewers = read_reviewers(Path(REVIEWERS).read_text() if Path(REVIEWERS).exists() else "")
         authorize(actor, reviewers)
         patterns = guarded_patterns(Path(CODEOWNERS).read_text() if Path(CODEOWNERS).exists() else "")
-        if cmd.verb != "status":
-            today = now[:10]
-            done = builds_today(today)
-            if len(done) >= MAX_BUILDS_PER_DAY:
-                raise Refused(f"{len(done)} Nightly builds today already, the most a day takes: the next scheduled "
-                              "one (20:17 UTC) builds the set.")
+        capped = ""
+        if cmd.verb != "status" and len(done := builds_today(now[:10])) >= MAX_BUILDS_PER_DAY:
+            capped = f"{len(done)} Nightly builds today already, the most a day takes"
+            # The council can always take something out, or the next build would still ship it.
+            if cmd.verb not in ("clear", "remove") or not is_owner(actor):
+                raise Refused(f"{capped}: the next scheduled one (20:17 UTC) builds the set.")
         results: list[Result] = []
 
         def change(state: dict, builds: str):
@@ -671,7 +674,9 @@ def command() -> None:
         answer(repo, issue, str(e))
         return
     text = result.answer
-    if result.build:
+    if result.build and capped:
+        text += f"\n\nSaved, but no build started: {capped}."
+    elif result.build:
         run = dispatch(repo, issue, f"{issue}-{int(time.time())}", result.dry_run)
         text += f"\n\nBuilding: {run}. I'll answer here when it's {'done' if result.dry_run else 'published'}."
     answer(repo, issue, text)

@@ -4,7 +4,7 @@ Horizon collects nothing unless the player says yes. The launcher asks once, wit
 
 Two exceptions:
 
-- The anonymous ["I'm playing" ping](#the-im-playing-ping) behind the launcher's "N playing now": it holds nothing about the player, and the launcher says so next to the switches.
+- The anonymous ["I'm playing" ping](#the-im-playing-ping) behind the launcher's "N playing now": it holds nothing about the player. It is on until the player turns it off, with its own switch next to the four.
 - The cosmetics service's *Show me as Horizon* (Extras › Cosmetics, on by default): a signed-in account tells the cosmetics service, at start and then every hour, that it plays Horizon, so other Horizon players see the Horizon mark beside its name. The service reports it for 3 hours, and anyone can ask it whether an account played Horizon in that window. Turning the setting off makes the service forget the account at once. It is not part of telemetry and the switches above don't cover it: see [cosmetics.md](cosmetics.md).
 
 ## Consent
@@ -24,7 +24,7 @@ Nothing leaves the machine without consent:
 - `outbox::push` keeps an item only if its kind is allowed.
 - `upload::flush` reads the consent again before sending and deletes any waiting item whose kind the player has turned off since, so with everything off it never opens a connection.
 
-`tests/consent_gating.rs` checks this against a local mock server that counts connections.
+`crates/horizon-telemetry/tests/consent_gating.rs` checks this against a local mock server that counts connections.
 
 ## What is sent
 
@@ -70,12 +70,12 @@ Never sent: account names or UUIDs, world names, server or LAN addresses, chat, 
 - The launcher sends the outbox when it starts and when it closes. Items go as one JSON batch (`{"schema":1,"install_id":…,"items":[…]}`, up to 64 items and 1 MiB), compressed with zstd: `POST /v1/batch` with `Content-Encoding: zstd`. A day's perf summaries are under 2 KB on the wire.
 - After a failure the launcher waits a minute, doubling up to a day, and sends at most 8 batches a day. A batch the server refuses with a 4xx (not 429) is dropped.
 - The server is `https://telemetry.playhorizon.dev` (`DEFAULT_ENDPOINT`), on Ludovic's home server in Switzerland, behind Cloudflare. `HORIZON_TELEMETRY_URL` names another one (a local server); `HORIZON_TELEMETRY_URL=off` sends nothing at all, no ping either. Tests, CI and the benchmark and test harnesses set `off`.
-- What is sent still depends on the switches: with every switch off nothing but the ping leaves, and the outbox stays empty.
+- What is sent still depends on the switches: with the four switches off nothing but the ping leaves, and the outbox stays empty. With the ping's switch off too, no telemetry leaves from the next game start on.
 - `SCHEMA` versions the format. New optional fields keep it. A field that changes meaning or goes bumps it, and the server keeps reading the older ones.
 
 ## The "I'm playing" ping
 
-Ludovic decided on 2026-10-22 to count every player, with or without consent, and to tell them. The launcher's first-run question and Settings → Data collection show it as an "Always on" row next to the switches. Players who answered the question before the ping existed see the same text once on the Play page. The privacy page on playhorizon.dev says the same.
+Ludovic decided on 2026-10-22 to count every player by default and to tell them. The ping has its own switch (`Settings::ping_off`), on until the player turns it off: on the launcher's first-run welcome, in its data question, where "Turn everything off" covers the ping too, and in Settings → Data collection. With it off, the launcher starts the game with `HORIZON_NO_HEARTBEAT` and the game sends no ping; a game that is already running keeps pinging until it closes. Players who answered the question before the ping existed see the same text once on the Play page.
 
 While the game runs (not a dedicated server, a benchmark or a run that quits by itself), a thread of its own (`crates/horizon-heartbeat`, which the official executable plugs into the game) sends `POST /v1/live` once a minute. It also sends one at once when a world is opened to or closed from LAN or friends:
 
@@ -149,7 +149,7 @@ notifications.
 ## Server
 
 - `POST /v1/batch`
-- `DELETE /v1/installs/<install_id>`: deletes everything sent under that ID.
+- `DELETE /v1/installs/<install_id>`: deletes everything sent under that ID, given the install's delete secret as `Authorization: Bearer <secret>`. The secret is generated with the install ID at consent and kept only in `telemetry/consent.json` on the player's machine; batches carry only its SHA-256 (`delete_hash`), which is what the server stores. Knowing an install ID alone no longer deletes anything once a hash is registered. The exception is an install whose rows arrived before batches carried a hash and so has none registered yet: the first hash any batch registers for it sticks, so someone who knows that ID can register a hash of their own choosing with one crafted batch and then delete the install's earlier rows with the matching secret (and, by registering first, block the owner's own deletion). This lasts only until the owner's next post-fix batch registers its hash or the rows expire with the rest; from then on, a valid deletion removes those earlier rows too.
 - `GET /v1/aggregate`: the anonymous totals the website's results page reads. Its `breakdowns` split the play sessions of the period by hardware class (below), each class with its installs, sessions, hours and mean p50 and p99 frame times. Its `slow_frames` list what froze, per release and step: the slow frames, the sessions and installs that had one, and the longest frame and step, for steps at least as many installs had as the groups need.
 - `GET /v1/benchmarks/summary`: players' benchmark uploads grouped by GPU, CPU, render distance and game for playhorizon.dev/benchmarks. A group shows only with at least 3 different installs, and only its medians and counts: no install ID, day, OS version, driver, exact memory or screen. Uploads are never published one by one. Each group's `breakdowns` count its installs per hardware class.
 - `GET /v1/export/benchmarks` and `GET /v1/export/hardware`: for the maintainers' performance work only, behind a bearer token the public cannot use (404 while the server has none). The raw benchmark reports and the play sessions per machine description, including CPU threads and physical cores, with no minimum group size. Nothing identifying: no install ID, and only what a player already agreed to send (this page's lists).

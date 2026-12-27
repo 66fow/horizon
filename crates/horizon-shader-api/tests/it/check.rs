@@ -117,6 +117,349 @@ fn the_options_sizing_the_shadow_map_need_no_override() {
         &manifest(""),
         "option \"shadow_size\": no stage declares `override shadow_size: u32`",
     );
+    // The engine draws the entities into the map or not: their option needs no override either.
+    let mut files = sample().files;
+    let text = manifest("resolution_option = \"shadow_size\"\nentities_option = \"mob_shadows\"\n");
+    let text = format!(
+        "{text}[[options]]\nid = \"mob_shadows\"\nname = \"Mob shadows\"\ntype = \"bool\"\n\
+         default = true\n"
+    );
+    files.insert(MANIFEST.into(), text.into_bytes());
+    let report = check(&Pack::from_files(files).unwrap()).unwrap();
+    assert_eq!(
+        report.shadow.unwrap().entities_option.as_deref(),
+        Some("mob_shadows")
+    );
+}
+
+#[test]
+fn the_option_controlling_sky_clouds_needs_no_override() {
+    let sky_pack = |clouds: &str, opt: &str| {
+        let manifest = format!(
+            "schema = 1\nid = \"c\"\nname = \"C\"\nversion = \"1\"\napi = \"0.2\"\n\
+             [sky]\nfile = \"sky.wgsl\"\nclouds = {clouds}\n{opt}"
+        );
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(MANIFEST.into(), manifest.into_bytes());
+        files.insert(
+            "sky.wgsl".into(),
+            b"fn sky(input: SkyInput) -> vec4<f32> { return input.color; }\n".to_vec(),
+        );
+        Pack::from_files(files).unwrap()
+    };
+    let bool_opt = "[[options]]\nid = \"vanilla_clouds\"\nname = \"Vanilla\"\n\
+                    type = \"bool\"\ndefault = false\n";
+    let report = check(&sky_pack("\"vanilla_clouds\"", bool_opt)).unwrap();
+    assert_eq!(
+        report.sky.unwrap().clouds,
+        Some(horizon_shader_api::SkyClouds::Option(
+            "vanilla_clouds".into()
+        ))
+    );
+    let choice_opt = "[[options]]\nid = \"clouds\"\nname = \"Clouds\"\ntype = \"choice\"\n\
+                      values = [\"Off\", \"Vanilla\", \"Volumetric\"]\ndefault = \"Volumetric\"\n";
+    let report = check(&sky_pack(
+        "{ option = \"clouds\", values = [1] }",
+        choice_opt,
+    ))
+    .unwrap();
+    assert_eq!(
+        report.sky.unwrap().clouds,
+        Some(horizon_shader_api::SkyClouds::Values {
+            option: "clouds".into(),
+            values: vec![1],
+        })
+    );
+}
+
+#[test]
+fn sky_orbit_and_tilt_options_need_no_override_and_day_count_compiles() {
+    let manifest = "\
+schema = 1
+id = \"sky_opts\"
+name = \"Sky opts\"
+version = \"1\"
+api = \"0.2\"
+[sky]
+file = \"sky.wgsl\"
+sun_path_rotation_option = \"tilt\"
+moon_period = 8.0
+moon_period_option = \"orbit\"
+[[options]]
+id = \"tilt\"
+name = \"Tilt\"
+type = \"int\"
+min = -90
+max = 90
+default = -20
+[[options]]
+id = \"orbit\"
+name = \"Orbit\"
+type = \"bool\"
+default = true
+";
+    let sky = "\
+fn sky(input: SkyInput) -> vec4<f32> {
+    let day = f32(frame.day_count % 8u) / 8.0;
+    return vec4<f32>(max(input.direction * 0.5 + 0.5, vec3<f32>(day)), 1.0);
+}
+";
+    let files = [(MANIFEST, manifest), ("sky.wgsl", sky)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let report = check(&Pack::from_files(files).unwrap()).unwrap();
+    let stage = report.sky.unwrap();
+    assert_eq!(stage.sun_path_rotation_option.as_deref(), Some("tilt"));
+    assert_eq!(stage.moon_period, Some(8.0));
+    assert_eq!(stage.moon_period_option.as_deref(), Some("orbit"));
+}
+
+#[test]
+fn reflection_scale_option_needs_no_override() {
+    let manifest = |keys: &str, opt: &str| {
+        format!(
+            "schema = 1\nid = \"mirror_scale\"\nname = \"Mirror scale\"\nversion = \"1\"\n\
+             api = \"0.2\"\n[material]\nfile = \"m.wgsl\"\n[reflection]\n{keys}\n{opt}"
+        )
+    };
+    let material = "fn material(input: MaterialInput) -> Surface {\n    \
+                    return Surface(textureSampleLevel(reflection, reflection_sampler, input.screen, 0.0));\n}\n";
+    let bool_opt = "[[options]]\nid = \"hi_mirror\"\nname = \"Sharp mirror\"\ntype = \"bool\"\n\
+                    default = false\n";
+    let choice_opt = "[[options]]\nid = \"mirror_res\"\nname = \"Mirror scale\"\ntype = \"choice\"\n\
+                      values = [\"0.5\", \"1\"]\ndefault = \"0.5\"\n";
+
+    for (keys, opt, expected_id) in [
+        ("scale_option = \"hi_mirror\"\n", bool_opt, "hi_mirror"),
+        ("scale_option = \"mirror_res\"\n", choice_opt, "mirror_res"),
+    ] {
+        let files = [
+            (MANIFEST.to_owned(), manifest(keys, opt).into_bytes()),
+            ("m.wgsl".to_owned(), material.as_bytes().to_vec()),
+        ]
+        .into();
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        assert_eq!(
+            report.reflection.unwrap().scale_option.as_deref(),
+            Some(expected_id)
+        );
+    }
+
+    // Without `scale_option`, the unreferenced option is still rejected for missing an override.
+    let files = [
+        (MANIFEST.to_owned(), manifest("", bool_opt).into_bytes()),
+        ("m.wgsl".to_owned(), material.as_bytes().to_vec()),
+    ]
+    .into();
+    let errs = check(&Pack::from_files(files).unwrap()).unwrap_err();
+    assert!(
+        errs.iter().any(|p| {
+            p.message
+                .contains("option \"hi_mirror\": no stage declares `override hi_mirror: bool`")
+        }),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn world_and_darkness_frame_fields_compile_when_named() {
+    let manifest = "\
+schema = 1
+id = \"world_fields\"
+name = \"World fields\"
+version = \"1\"
+api = \"0.2\"
+[[post]]
+file = \"post.wgsl\"
+";
+    let post = "\
+fn post(input: PostInput) -> vec4<f32> {
+    let pos = vec3<f32>(frame.camera_block % vec3<i32>(64)) + frame.camera_fraction;
+    let h = f32(frame.world_height + frame.logical_height - frame.min_y);
+    let flags = f32(frame.has_skylight + frame.has_ceiling);
+    return vec4<f32>(input.color.rgb * (1.0 - frame.darkness_factor) + pos * 0.0 + vec3<f32>((h + flags) * 0.0), 1.0);
+}
+";
+    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    check(&Pack::from_files(files).unwrap()).unwrap();
+}
+
+fn post_manifest(id: &str, name: &str) -> String {
+    format!(
+        r#"
+schema = 1
+id = "{id}"
+name = "{name}"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#
+    )
+}
+
+fn compose_post(manifest: &str, post: &str) -> String {
+    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text
+}
+
+#[test]
+fn naming_either_end_flash_field_exposes_the_pair() {
+    let manifest = post_manifest("end_flash", "End flash");
+    for expression in ["frame.end_flash", "frame.end_flash_direction.y"] {
+        let post = format!(
+            "fn post(input: PostInput) -> vec4<f32> {{ return input.color * {expression}; }}"
+        );
+        let composed = compose_post(&manifest, &post);
+        assert!(composed.contains("end_flash: f32"));
+        assert!(composed.contains("end_flash_direction: vec3<f32>"));
+    }
+}
+
+#[test]
+fn naming_either_block_selection_field_declares_both() {
+    let manifest = post_manifest("selection", "Selection");
+    for expression in [
+        "frame.selected_block",
+        "vec4<f32>(f32(frame.selected_block_material))",
+    ] {
+        let post = format!("fn post(input: PostInput) -> vec4<f32> {{ return {expression}; }}");
+        let composed = compose_post(&manifest, &post);
+        assert!(composed.contains("selected_block: vec4<f32>"));
+        assert!(composed.contains("selected_block_material: u32"));
+    }
+}
+
+#[test]
+fn naming_boss_battle_exposes_the_field() {
+    let manifest = post_manifest("boss_battle", "Boss battle");
+    let post =
+        "fn post(input: PostInput) -> vec4<f32> { return input.color * f32(frame.boss_battle); }";
+    let composed = compose_post(&manifest, post);
+    assert!(composed.contains("boss_battle: u32"));
+
+    let plain = "fn post(input: PostInput) -> vec4<f32> { return input.color; }";
+    let composed = compose_post(&manifest, plain);
+    assert!(!composed.contains("boss_battle: u32"));
+}
+
+#[test]
+fn naming_any_player_field_exposes_the_group() {
+    let manifest = post_manifest("player_state", "Player state");
+    for expression in [
+        "frame.health",
+        "frame.mood",
+        "f32(frame.is_gliding)",
+        "f32(frame.first_person)",
+    ] {
+        let post = format!(
+            "fn post(input: PostInput) -> vec4<f32> {{ return input.color * {expression}; }}"
+        );
+        let composed = compose_post(&manifest, &post);
+        assert!(composed.contains("health: f32"));
+        assert!(composed.contains("max_health: f32"));
+        assert!(composed.contains("food: f32"));
+        assert!(composed.contains("air: f32"));
+        assert!(composed.contains("armor: f32"));
+        assert!(composed.contains("mood: f32"));
+        assert!(composed.contains("is_hurt: u32"));
+        assert!(composed.contains("is_burning: u32"));
+        assert!(composed.contains("is_sneaking: u32"));
+        assert!(composed.contains("is_sprinting: u32"));
+        assert!(composed.contains("is_swimming: u32"));
+        assert!(composed.contains("is_gliding: u32"));
+        assert!(composed.contains("is_spectator: u32"));
+        assert!(composed.contains("is_invisible: u32"));
+        assert!(composed.contains("is_riding: u32"));
+        assert!(composed.contains("is_on_ground: u32"));
+        assert!(composed.contains("right_handed: u32"));
+        assert!(composed.contains("first_person: u32"));
+    }
+}
+
+#[test]
+fn a_pack_can_read_lightning_without_requesting_end_flash() {
+    let manifest = post_manifest("lightning", "Lightning");
+    let post = "fn post(input: PostInput) -> vec4<f32> { return frame.lightning; }";
+    let composed = compose_post(&manifest, post);
+    assert!(composed.contains("lightning: vec4<f32>"));
+    assert!(!composed.contains("end_flash: f32"));
+}
+
+#[test]
+fn a_pack_with_biomes_reads_frame_biome_key() {
+    let manifest = r#"
+schema = 1
+id = "biomes"
+name = "Biomes"
+version = "1"
+api = "0.2"
+[[biomes]]
+key = 1
+biomes = ["swamp", "mangrove_swamp"]
+[[post]]
+file = "post.wgsl"
+"#;
+    let post = "fn post(input: PostInput) -> vec4<f32> {\
+        return vec4<f32>(f32(frame.biome_key) / 255.0);\
+    }";
+    let composed = compose_post(manifest, post);
+    assert!(composed.contains("biome_key: u32"));
+}
+
+#[test]
+fn biome_key_is_the_first_entry_naming_the_biome() {
+    use horizon_shader_api::manifest::{BiomeEntry, biome_key};
+    let entries = [
+        BiomeEntry {
+            key: 2,
+            biomes: vec!["*_peaks".into(), "minecraft:cherry_grove".into()],
+        },
+        BiomeEntry {
+            key: 1,
+            biomes: vec!["swamp".into(), "minecraft:*".into()],
+        },
+    ];
+    // The first matching entry wins whichever patterns it lists, and a pattern without a
+    // namespace is in `minecraft`.
+    assert_eq!(biome_key(&entries, "minecraft:jagged_peaks"), 2);
+    assert_eq!(biome_key(&entries, "minecraft:cherry_grove"), 2);
+    assert_eq!(biome_key(&entries, "minecraft:mangrove_swamp"), 1);
+    assert_eq!(biome_key(&entries, "mod:custom"), 0);
+}
+
+#[test]
+fn naming_either_dynamic_light_field_declares_both() {
+    let manifest = post_manifest("dynamic_lights", "Dynamic lights");
+    for expression in [
+        "vec4<f32>(f32(frame.dynamic_light_count))",
+        "frame.dynamic_lights[0]",
+    ] {
+        let post = format!("fn post(input: PostInput) -> vec4<f32> {{ return {expression}; }}");
+        let composed = compose_post(&manifest, &post);
+        assert!(composed.contains("dynamic_lights: array<vec4<f32>, 16>"));
+        assert!(composed.contains("dynamic_light_count: u32"));
+        assert!(!composed.contains("end_flash: f32"));
+    }
+}
+
+#[test]
+fn naming_held_item_exposes_the_field() {
+    let manifest = post_manifest("held_item", "Held item");
+    let post = "fn post(input: PostInput) -> vec4<f32> { return input.color * vec4<f32>(vec2<f32>(frame.held_item), 0.0, 1.0); }";
+    let composed = compose_post(&manifest, post);
+    assert!(composed.contains("held_item: vec2<u32>"));
+    assert!(!composed.contains("boss_battle: u32"));
+
+    let plain = "fn post(input: PostInput) -> vec4<f32> { return input.color; }";
+    let composed = compose_post(&manifest, plain);
+    assert!(!composed.contains("held_item: vec2<u32>"));
 }
 
 #[test]
@@ -167,6 +510,129 @@ fn texture_reads_have_a_budget() {
             "override saturation: f32 = 1.1;\noverride tonemap: u32 = 1u;\nfn post(input: PostInput) -> vec4<f32> {{\n    var c = input.color;\n{reads}    return c;\n}}\n"
         ),
         "texture reads; a stage may write 64",
+    );
+}
+
+const GRADE_OPTIONS: &str = "override saturation: f32 = 1.1;\noverride tonemap: u32 = 1u;\n";
+
+fn grade_warnings(shader: &str) -> Vec<Problem> {
+    let mut files = sample().files;
+    files.insert(GRADE.into(), shader.as_bytes().to_vec());
+    let pack = Pack::from_files(files).unwrap();
+    let (_, warnings) = check::check_with_warnings(&pack).expect("valid shader API 0.2 pack");
+    warnings.into_iter().filter(|p| p.file == GRADE).collect()
+}
+
+fn warning(shader: &str, expected: &str) {
+    let warnings = grade_warnings(shader);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].message.contains(expected), "{warnings:?}");
+}
+
+#[test]
+fn a_loop_without_a_proven_bound_is_advisory() {
+    for body in [
+        "var i = 0u; while i < tonemap { i++; }",
+        "for (var i = 0u; i < tonemap; i++) {}",
+        "for (var i = 0; i < 4; i++) { i += 1; }",
+        "for (var i: i32 = 2147483646; i <= 2147483647; i++) {}",
+    ] {
+        let shader = format!(
+            "{GRADE_OPTIONS}fn post(input: PostInput) -> vec4<f32> {{\n    {body}\n    return input.color;\n}}\n"
+        );
+        warning(&shader, "cannot bound this loop");
+    }
+    // Only Horizon's helper promises the renderer's per-cell limit.
+    let shader = "fn ray_lights_near(p: vec3<f32>) -> vec2<u32> { return vec2<u32>(u32(p.x)); }
+fn post(input: PostInput) -> vec4<f32> {
+    let near = ray_lights_near(input.color.rgb);
+    var color = input.color;
+    for (var i = 0u; i < near.y; i++) { color *= 0.5; }
+    return color;
+}
+";
+    warning(
+        &format!("{GRADE_OPTIONS}{shader}"),
+        "cannot bound this loop",
+    );
+}
+
+#[test]
+fn sampling_cost_follows_the_loops_that_actually_run() {
+    // 7 × 7 reads, then 15 on either branch. The renderer itself also
+    // reads the input color and depth, outside the pack's function.
+    let shader = "const taps: i32 = 7;
+fn tap(x: i32, y: i32) -> vec4<f32> {
+    return textureLoad(previous, vec2<i32>(x, y), 0);
+}
+fn post(input: PostInput) -> vec4<f32> {
+    var color = input.color;
+    for (var x = 0; x < taps; x++) {
+        for (var y = 0; y < taps; y++) { color += tap(x, y); }
+    }
+    if input.uv.x > 0.5 {
+        for (var j = 14; j >= 0; j--) { color += textureLoad(previous, vec2<i32>(0, j), 0); }
+    } else {
+        for (var j = 0; 30 > j; j += 2) { color += tap(j, 0); }
+    }
+    return color / 65.0;
+}
+";
+    let shader = format!("{GRADE_OPTIONS}{shader}");
+    assert!(
+        grade_warnings(&shader).is_empty(),
+        "exactly 64 texture reads"
+    );
+    for init in ["for (var j = 15;", "var j = 14; j = 15; for (;"] {
+        warning(
+            &shader.replace("for (var j = 14;", init),
+            "65 texture reads after expanding calls and loops",
+        );
+    }
+}
+
+#[test]
+fn an_early_return_skips_the_following_texture_read() {
+    let shader = "fn tap(k: i32) -> vec4<f32> {
+    if k > 30 { return textureLoad(previous, vec2<i32>(k, 0), 0); }
+    return textureLoad(previous, vec2<i32>(0, k), 0);
+}
+fn post(input: PostInput) -> vec4<f32> {
+    var color = input.color;
+    for (var i = 0; i < 64; i++) { color += tap(i); }
+    return color / 65.0;
+}
+";
+    let shader = format!("{GRADE_OPTIONS}{shader}");
+    assert!(
+        grade_warnings(&shader).is_empty(),
+        "one texture read per call"
+    );
+    warning(
+        &shader.replace("i < 64", "i < 65"),
+        "65 texture reads after expanding calls and loops",
+    );
+}
+
+#[test]
+fn each_helper_invocation_counts_toward_the_budgets() {
+    let reads = "    color += tap();\n".repeat(65);
+    warning(
+        &format!(
+            "{GRADE_OPTIONS}fn tap() -> vec4<f32> {{ return textureLoad(previous, vec2<i32>(0), 0); }}\n\
+             fn post(input: PostInput) -> vec4<f32> {{\n    var color = input.color;\n{reads}    return color;\n}}\n"
+        ),
+        "65 texture reads after expanding calls and loops",
+    );
+
+    let work = "    value += 1.0;\n".repeat(100);
+    let calls = "    value += grade(input.color.r);\n".repeat(200);
+    warning(
+        &format!(
+            "{GRADE_OPTIONS}fn grade(start: f32) -> f32 {{\n    var value = start;\n{work}    return value;\n}}\n\
+             fn post(input: PostInput) -> vec4<f32> {{\n    var value = 0.0;\n{calls}    return input.color + vec4<f32>(value);\n}}\n"
+        ),
+        "expressions after expanding calls and loops",
     );
 }
 
@@ -272,17 +738,37 @@ fn only_a_material_that_calls_set_surface_needs_its_target() {
     let pack = Pack::from_files(files.clone()).unwrap();
     assert!(!calls(&pack));
     let material = pack.manifest.material.as_ref().unwrap().file.clone();
-    files.insert(
-        material,
-        b"override reflections: bool = true;
-fn material(input: MaterialInput) -> Surface {
-    set_surface(input.normal, 0.5, 7.0);
+    for (statement, expected) in [
+        ("set_surface(input.normal, 0.5, 7.0);", true),
+        ("set_surface (input.normal, 0.5, 7.0);", true),
+        ("set_surface /* note */ (input.normal, 0.5, 7.0);", true),
+        (
+            "set_surface /* outer /* nested */ end */ // args\n(input.normal, 0.5, 7.0);",
+            true,
+        ),
+        (
+            "let flags = Flags(1.0); let value = flags.set_surface;",
+            false,
+        ),
+        ("// set_surface(input.normal, 0.5, 7.0);", false),
+        ("/* set_surface(input.normal, 0.5, 7.0); */", false),
+    ] {
+        let source = format!(
+            "override reflections: bool = true;
+struct Flags {{ set_surface: f32 }}
+fn material(input: MaterialInput) -> Surface {{
+    {statement}
     return Surface(input.albedo);
-}
+}}
 "
-        .to_vec(),
-    );
-    assert!(calls(&Pack::from_files(files).unwrap()));
+        );
+        files.insert(material.clone(), source.into_bytes());
+        assert_eq!(
+            calls(&Pack::from_files(files.clone()).unwrap()),
+            expected,
+            "{statement}"
+        );
+    }
 }
 
 /// The sample with `[displacement]` added to its manifest and `material.wgsl` replaced.
@@ -441,11 +927,11 @@ fn a_pack_constructs_no_struct_horizon_hands_it() {
         [("tonemap.wgsl".into(), 2)],
         "{p:#?}"
     );
-    let fields: Vec<String> = horizon_shader_api::Frame::WGSL
-        .fields
-        .iter()
-        .map(|f| format!("{}()", f.ty))
-        .collect();
+    let fields: Vec<String> =
+        horizon_shader_api::Frame::declared(false, false, false, false, false, false)
+            .into_iter()
+            .map(|f| format!("{}()", f.ty))
+            .collect();
     let tonemap = format!(
         "const still = Frame({});\n\
          fn tonemap(input: TonemapInput) -> vec3<f32> {{ return input.color * still.headroom; }}\n",
@@ -455,7 +941,7 @@ fn a_pack_constructs_no_struct_horizon_hands_it() {
     assert_eq!(refused(&p, "Frame"), [("tonemap.wgsl".into(), 1)], "{p:#?}");
 
     let material = "fn material(input: MaterialInput) -> Surface {\n    \
-                    let again = MaterialInput(input.albedo, input.tint, input.light, input.lightmap, \
+                    let again = MaterialInput(input.albedo, input.tint, input.shade, input.ao, input.light, input.lightmap, \
                     input.position, input.uv, input.translucent, input.tags, input.material, input.screen, \
                     input.face, input.fluid, input.emission, input.normal, input.tangent, input.colored_light, \
                     input.displaced);\n    \
@@ -469,7 +955,7 @@ fn a_pack_constructs_no_struct_horizon_hands_it() {
 
     // `surface_at`'s result: Horizon's helper builds it, the pack doesn't.
     let post = "fn post(input: PostInput) -> vec4<f32> {\n    \
-                let s = SurfaceData(true, vec3<f32>(0.0, 1.0, 0.0), 0.5, 0.0);\n    \
+                let s = SurfaceData(true, vec3<f32>(0.0, 1.0, 0.0), 0.5, 0.0, 0.0, 0.0, 0.0, 0u);\n    \
                 return input.color * s.smoothness * surface_at(vec2<i32>(input.pixel)).smoothness;\n}\n";
     let p = post_pack(post, TONEMAP, "").expect_err("should fail");
     assert_eq!(
@@ -531,6 +1017,16 @@ fn the_own_fog_fixture_passes() {
 fn entity_pack(entity: &str) -> Result<horizon_shader_api::Report, Vec<Problem>> {
     let manifest = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
                     [entity]\nfile = \"entity.wgsl\"\nname = \"Mobs\"\n";
+    let files = [(MANIFEST, manifest), ("entity.wgsl", entity)]
+        .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+        .into();
+    check(&Pack::from_files(files).unwrap())
+}
+
+/// A pack of the entity stage alone, with `[entity] entity_maps = true`.
+fn entity_maps_pack(entity: &str) -> Result<horizon_shader_api::Report, Vec<Problem>> {
+    let manifest = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
+                    [entity]\nfile = \"entity.wgsl\"\nentity_maps = true\n";
     let files = [(MANIFEST, manifest), ("entity.wgsl", entity)]
         .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
         .into();
@@ -614,6 +1110,25 @@ fn the_entity_stage_is_checked_like_the_material_s() {
         [("entity.wgsl".into(), 2)],
         "{p:#?}"
     );
+}
+
+/// `entity_normal_map` and `entity_specular_map` are there for a pack that sets
+/// `[entity] entity_maps`, which the renderer then binds (`entity_maps`), and only then:
+/// without the key they are unknown names, and a pack's own definition of one stands.
+#[test]
+fn an_entity_stage_has_the_atlas_maps_under_entity_maps() {
+    let reads = "fn entity(input: EntityInput) -> Surface {\n    \
+                 let n = entity_normal_map(input.uv);\n    \
+                 return Surface(input.albedo * entity_specular_map(input.uv).r * n.b);\n}\n";
+    assert!(entity_maps_pack(reads).unwrap().stages[0].entity_maps());
+    let plain = "fn entity(input: EntityInput) -> Surface { return Surface(input.albedo); }\n";
+    assert!(!entity_pack(plain).unwrap().stages[0].entity_maps());
+    assert!(entity_pack(reads).is_err(), "the helpers need the key");
+    let own = "fn entity_normal_map(uv: vec2<f32>) -> vec4<f32> {\n    \
+               return vec4<f32>(0.5, 0.5, 1.0, 1.0); }\n\
+               fn entity(input: EntityInput) -> Surface {\n    \
+               return Surface(entity_normal_map(input.uv));\n}\n";
+    assert!(!entity_pack(own).unwrap().stages[0].entity_maps());
 }
 
 /// `EntityInput.entity_material` is there for a pack whose files name it, and only then.
@@ -1844,7 +2359,7 @@ fn a_stage_holds_twenty_four_thousand_expressions() {
     );
 }
 
-/// The limits through the whole check, not the manifest alone: 40 post passes and 128 options,
+/// The limits through the whole check, not the manifest alone: 40 post passes and 1024 options,
 /// each option an `override` one pass reads, translate for every backend; one more pass or one
 /// more option and the pack is refused.
 #[test]
@@ -1876,13 +2391,13 @@ fn a_pack_at_the_post_and_option_limits_passes_the_check() {
         files.insert(MANIFEST.into(), manifest.into_bytes());
         Pack::from_files(files)
     };
-    let report = check(&pack(40, 128).unwrap()).unwrap();
+    let report = check(&pack(40, 1024).unwrap()).unwrap();
     let post = (report.stages.iter()).filter(|s| s.kind == StageKind::Post);
     assert_eq!(post.count(), 40);
-    let e = pack(41, 128).unwrap_err();
+    let e = pack(41, 1024).unwrap_err();
     assert!(e.contains("41 post passes; a pack may chain 40"), "{e}");
-    let e = pack(40, 129).unwrap_err();
-    assert!(e.contains("129 options; a pack may declare 128"), "{e}");
+    let e = pack(40, 1025).unwrap_err();
+    assert!(e.contains("1025 options; a pack may declare 1024"), "{e}");
 }
 
 /// A 0.2 pack with `[ray_tracing]` and the entity stage `entity` (no post pass, no material),
