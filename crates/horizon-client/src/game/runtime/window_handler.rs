@@ -468,6 +468,16 @@ impl Game<'_> {
         #[cfg(target_os = "ios")]
         if let Some(mut wait) = self.redraw_finished.take() {
             if wait.woke {
+                if let Some(wake) = WAKE.take()
+                    && let Some(renderer) = self.renderer.as_mut()
+                {
+                    let now = Instant::now();
+                    renderer.ios_wake_sample(
+                        now.saturating_duration_since(wake.start),
+                        wake.before_idle.map(|t| now.saturating_duration_since(t)),
+                        wake.callbacks,
+                    );
+                }
                 wait.phase.lap("ios_wake_to_idle");
             }
             wait.total.lap("ios_redraw_to_idle");
@@ -632,6 +642,72 @@ impl Game<'_> {
     }
 }
 
+// Window callbacks can arrive before the redraw. Measure them at the outer
+// winit boundary, including stack growth, without borrowing the Game across
+// callback dispatch. A nested event belongs to its outer callback's time.
+#[cfg(target_os = "ios")]
+#[derive(Clone, Copy)]
+struct Wake {
+    start: Instant,
+    callbacks: [(u32, Duration); 5],
+    inside: bool,
+    before_idle: Option<Instant>,
+}
+
+#[cfg(target_os = "ios")]
+thread_local! {
+    static WAKE: std::cell::Cell<Option<Wake>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "ios")]
+#[derive(Clone, Copy)]
+pub(super) enum Callback {
+    Touch,
+    Pointer,
+    Keyboard,
+    Device,
+    Other,
+}
+
+#[cfg(target_os = "ios")]
+impl Callback {
+    pub(super) fn window(event: &WindowEvent) -> Self {
+        match event {
+            WindowEvent::Touch(_) => Self::Touch,
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
+            | WindowEvent::CursorMoved { .. } => Self::Pointer,
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => Self::Keyboard,
+            _ => Self::Other,
+        }
+    }
+
+    pub(super) fn measure(self, run: impl FnOnce()) {
+        let Some(mut window) = WAKE.get().filter(|w| !w.inside && w.before_idle.is_none()) else {
+            return run();
+        };
+        window.inside = true;
+        WAKE.set(Some(window));
+        let started = Instant::now();
+        run();
+        let elapsed = started.elapsed();
+        // Interruption or a new cycle during the callback invalidates it.
+        if WAKE.get().is_some_and(|w| w.inside && w.start == window.start) {
+            window.inside = false;
+            let (count, total) = &mut window.callbacks[self as usize];
+            *count += 1;
+            *total += elapsed;
+            WAKE.set(Some(window));
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub(super) fn before_idle() {
+    if let Some(mut wake) = WAKE.get() {
+        wake.before_idle = Some(Instant::now());
+        WAKE.set(Some(wake));
+    }
+}
 // Keep the original aggregate and nest its phases. No extra redraw or timer.
 #[cfg(target_os = "ios")]
 pub(super) struct RedrawInterval {
@@ -654,11 +730,20 @@ impl RedrawInterval {
 impl ApplicationHandler for Game<'_> {
     #[cfg(target_os = "ios")]
     fn new_events(&mut self, _: &ActiveEventLoop, _: winit::event::StartCause) {
+        WAKE.set(None);
         if let Some(wait) = &mut self.redraw_finished
             && !wait.woke
         {
             wait.phase.lap("ios_redraw_to_wake");
             wait.woke = true;
+            if self.renderer.as_ref().is_some_and(|r| r.ios_capture_active()) {
+                WAKE.set(Some(Wake {
+                    start: Instant::now(),
+                    callbacks: [(0, Duration::ZERO); 5],
+                    inside: false,
+                    before_idle: None,
+                }));
+            }
         }
     }
 
@@ -737,6 +822,7 @@ impl ApplicationHandler for Game<'_> {
     }
     #[cfg(target_os = "ios")]
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        WAKE.set(None);
         self.redraw_requested = None;
         self.redraw_finished = None;
         self.ios_pending_ime_show = false;
