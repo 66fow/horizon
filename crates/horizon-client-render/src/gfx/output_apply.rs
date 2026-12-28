@@ -155,6 +155,9 @@ impl IosFifo {
         let setting = std::env::var("HORIZON_IOS_FIFO").ok();
         let mode = Self::choose(name, setting.as_deref().or(option_env!("HORIZON_IOS_FIFO")));
         log::info!("Horizon iOS FIFO policy: {mode:?} ({name})");
+        if mode == Self::Staged {
+            log::info!("Horizon iOS FIFO 3: 2 Metal frames + 1 staged scene on eligible SDR frames");
+        }
         mode
     }
 }
@@ -885,7 +888,7 @@ impl Renderer {
             self.ios_fifo_mode,
         );
         log::info!(
-            "Horizon iOS capture: stabil_a13=1 trace={mode:?} gpu_detail={gpu_detail} hud_marker_enabled={} recovery_enabled={}",
+            "Horizon iOS capture: stabil_a13=1 fifo3_trial=1 trace={mode:?} gpu_detail={gpu_detail} hud_marker_enabled={} recovery_enabled={}",
             super::ios_hud_marker_enabled(), self.ios_recovery_enabled,
         );
     }
@@ -897,6 +900,12 @@ impl Renderer {
         let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
         stats.display.finish();
         stats.display.log();
+        log::info!(
+            "Horizon iOS FIFO trial: staged_2_plus_1={} non_staged={} recovery_frames={}",
+            stats.staged,
+            (stats.sdr + stats.hdr).saturating_sub(stats.staged),
+            stats.recovery_frames,
+        );
         stats.recovery.log();
         stats.graph.events.sort_unstable_by_key(|e| e.0);
         stats.graph.log();
