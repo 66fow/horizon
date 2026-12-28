@@ -267,6 +267,13 @@ impl AppState {
 
         let (handler, event) = match (self.control_flow, self.take_state()) {
             (ControlFlow::Poll, AppStateImpl::PollFinished { waiting_handler }) => {
+                // Pause the 100 ns Poll timer during input and drawing, once a GPU
+                // redraw has woken this turn. events_cleared_transition re-arms it
+                // from the final flow decision (including Poll -> Poll). Requests
+                // made during redraw can still explicitly start the waker.
+                if self.dispatched_gpu_redraws.is_some() {
+                    self.waker.stop();
+                }
                 (waiting_handler, EventWrapper::StaticEvent(Event::NewEvents(StartCause::Poll)))
             },
             (ControlFlow::Wait, AppStateImpl::Waiting { waiting_handler, start }) => (
