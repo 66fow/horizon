@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 #[cfg_attr(all(test, not(target_os = "ios")), allow(dead_code))]
 mod ios_trace;
 #[cfg(any(target_os = "ios", test))]
+mod ios_pacing;
+#[cfg(any(target_os = "ios", test))]
 use ios_trace::{Decision, DisplayTrace, RecoveryLog};
 
 /// What an output's resources are made for: the encoding presented and the frame.
@@ -127,33 +129,27 @@ pub(super) fn frame_latency(mode: wgpu::PresentMode) -> u32 {
 }
 
 /// Metal allows one or two frames ahead. Mode 3 adds one application target,
-/// never a fourth CAMetalLayer drawable. Read the choice once per renderer.
+/// never a fourth CAMetalLayer drawable. Use one policy on the A13.
 #[cfg(any(target_os = "ios", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IosFifo {
     Adaptive,
-    Short,
-    Direct,
     Staged,
 }
 
 #[cfg(any(target_os = "ios", test))]
 impl IosFifo {
-    fn choose(name: &str, requested: Option<&str>) -> Self {
-        if name != "Apple A13" && !name.starts_with("Apple A13 ") {
-            return Self::Adaptive;
-        }
-        match requested {
-            Some("1") => Self::Short,
-            Some("2") => Self::Direct,
-            _ => Self::Staged,
+    fn choose(name: &str) -> Self {
+        if name == "Apple A13" || name.starts_with("Apple A13 ") {
+            Self::Staged
+        } else {
+            Self::Adaptive
         }
     }
 
     #[cfg(target_os = "ios")]
     pub(super) fn new(name: &str) -> Self {
-        let setting = std::env::var("HORIZON_IOS_FIFO").ok();
-        let mode = Self::choose(name, setting.as_deref().or(option_env!("HORIZON_IOS_FIFO")));
+        let mode = Self::choose(name);
         log::info!("Horizon iOS FIFO policy: {mode:?} ({name})");
         if mode == Self::Staged {
             log::info!("Horizon iOS FIFO 3: 2 Metal frames + 1 staged scene on eligible SDR frames");
@@ -171,12 +167,18 @@ pub(super) struct FifoStage {
     image: Option<wgpu::TextureView>,
     unavailable: bool,
     pub(super) recovery: StagedRecovery,
+    cadence: ios_pacing::Cadence,
 }
 
 #[cfg(target_os = "ios")]
 impl FifoStage {
+    pub(super) fn throttle_moves(&self) -> bool {
+        self.cadence.under_pressure()
+    }
+
     pub(super) fn reset_recovery(&mut self) {
         self.recovery = StagedRecovery::default();
+        self.cadence.pause();
     }
 
     pub(super) fn reset_output(&mut self, capture: &mut Option<FifoCapture>) {
@@ -266,20 +268,6 @@ impl IosPacing {
         playing: bool,
         current: u32,
     ) -> u32 {
-        // Staging never changes the CAMetalLayer depth. Explicit mode 1 is a
-        // short-queue experiment; a refusal or repeated misses ends the trial.
-        if mode == IosFifo::Short {
-            if !self.backed_off && playing && current == 1 {
-                if let Some(previous) = self.previous.replace(acquired) {
-                    let gap = acquired.saturating_duration_since(previous);
-                    self.misses = (self.misses << 1) | u64::from(gap >= Duration::from_millis(24));
-                    self.backed_off = self.misses.count_ones() >= 4;
-                }
-            } else {
-                self.pause();
-            }
-            return if self.backed_off || (!playing && current != 1) { 2 } else { 1 };
-        }
         if mode != IosFifo::Adaptive
             || preset != 120
             || refresh_millihertz.is_some_and(|rate| !(59_000..=61_000).contains(&rate))
@@ -336,12 +324,6 @@ pub(super) struct StagedRecovery {
 
 #[cfg(any(target_os = "ios", test))]
 impl StagedRecovery {
-    #[cfg(target_os = "ios")]
-    pub(super) fn enabled() -> bool {
-        let value = std::env::var("HORIZON_IOS_FIFO_RECOVERY").ok();
-        value.as_deref().or(option_env!("HORIZON_IOS_FIFO_RECOVERY")) != Some("0")
-    }
-
     pub(super) fn direct(&self) -> bool {
         self.remaining != 0
     }
@@ -597,6 +579,14 @@ pub(super) struct FifoCapture {
     max_recovery_gap: Duration,
     pub(super) staged: u32,
     #[cfg(target_os = "ios")]
+    paced: u32,
+    #[cfg(target_os = "ios")]
+    pressure_frames: u32,
+    #[cfg(target_os = "ios")]
+    upload_breaks: u32,
+    #[cfg(target_os = "ios")]
+    pub(super) compact_throttled: u32,
+    #[cfg(target_os = "ios")]
     pub(super) hud_markers: u32,
     pub(super) staged_times: Option<(Instant, Instant)>,
     started: Option<Instant>,
@@ -795,6 +785,20 @@ pub(super) struct TouchTimings {
 
 #[cfg(target_os = "ios")]
 impl Renderer {
+    pub fn ios_auto_upload_bytes(&self, arriving: bool, pending: usize) -> u64 {
+        if self.ios_fifo_mode == IosFifo::Staged && self.surface.is_some() {
+            self.ios_fifo_stage.cadence.upload_bytes(arriving, pending)
+        } else {
+            0
+        }
+    }
+
+    pub fn ios_upload_deferred(&mut self) {
+        if let Some(stats) = &mut self.ios_fifo_capture {
+            stats.upload_breaks += 1;
+        }
+    }
+
     pub fn ios_graph_frame(&mut self, wall_ms: f32) {
         if let Some(stats) = &mut self.ios_fifo_capture {
             stats.graph.record(stats.sdr + stats.hdr, wall_ms);
@@ -888,7 +892,7 @@ impl Renderer {
             self.ios_fifo_mode,
         );
         log::info!(
-            "Horizon iOS capture: stabil_a13=1 fifo3_trial=1 trace={mode:?} gpu_detail={gpu_detail} hud_marker_enabled={} recovery_enabled={}",
+            "Horizon iOS capture: stabil_a13=1 fifo3_trial=1 sync_a13=1 trace={mode:?} gpu_detail={gpu_detail} hud_marker_enabled={} recovery_enabled={}",
             super::ios_hud_marker_enabled(), self.ios_recovery_enabled,
         );
     }
@@ -905,6 +909,15 @@ impl Renderer {
             stats.staged,
             (stats.sdr + stats.hdr).saturating_sub(stats.staged),
             stats.recovery_frames,
+        );
+        log::info!(
+            "Horizon iOS sync: hinted={} pressure_frames={} upload_breaks={} compact_throttled={} backed_off={} floor_ms={:.1}",
+            stats.paced,
+            stats.pressure_frames,
+            stats.upload_breaks,
+            stats.compact_throttled,
+            self.ios_fifo_stage.cadence.backed_off(),
+            ms(ios_pacing::FLOOR),
         );
         stats.recovery.log();
         stats.graph.events.sort_unstable_by_key(|e| e.0);
@@ -990,8 +1003,30 @@ impl Renderer {
         self.finish_ios_touch_timings();
     }
 
-    pub(super) fn present_profiled(&mut self, drawable: wgpu::SurfaceTexture) {
-        let present = || self.queue.present(drawable);
+    pub(super) fn present_profiled(&mut self, drawable: wgpu::SurfaceTexture, staged: bool) {
+        let paced = if let (true, Some(acquired)) = (staged, self.acquired_at) {
+            let now = Instant::now();
+            self.ios_fifo_stage.cadence.present(
+                now,
+                self.ios_next_drawable,
+                now.saturating_duration_since(acquired),
+            )
+        } else {
+            self.ios_fifo_stage.cadence.pause();
+            false
+        };
+        if let Some(stats) = &mut self.ios_fifo_capture {
+            stats.paced += u32::from(paced);
+            stats.pressure_frames += u32::from(staged && self.ios_fifo_stage.cadence.under_pressure());
+        }
+        let present = || {
+            let send = || self.queue.present(drawable);
+            if paced {
+                wgpu::hal::metal::Queue::with_present_floor(ios_pacing::FLOOR, send);
+            } else {
+                send();
+            }
+        };
         if self.acquired_at.is_some()
             && let Some(stats) = &mut self.ios_fifo_capture
             && stats.display.mode != ios_trace::Mode::Off
@@ -1093,6 +1128,10 @@ impl Renderer {
             self.ios_fifo_stage.reset_recovery();
         }
         let current = self.config.desired_maximum_frame_latency;
+        self.ios_fifo_stage.cadence.enable(
+            playing && self.ios_fifo_mode == IosFifo::Staged && current == 2,
+            refresh_millihertz,
+        );
         let desired = self.ios_pacing.observe(
             self.ios_fifo_mode,
             acquired,
@@ -1860,7 +1899,7 @@ mod tests {
     #[test]
     fn a13_keeps_two_frames_even_after_sustained_steady_play() {
         for name in ["Apple A13 GPU", "Apple A13"] {
-            let mode = IosFifo::choose(name, None);
+            let mode = IosFifo::choose(name);
             assert_eq!(mode, IosFifo::Staged);
             let mut pacing = IosPacing::default();
             let mut now = Instant::now();
@@ -1874,24 +1913,10 @@ mod tests {
     }
 
     #[test]
-    fn a13_short_trial_backs_off_and_stays_direct_across_pauses() {
-        assert_eq!(IosFifo::choose("Apple A13", Some("2")), IosFifo::Direct);
-        assert_eq!(IosFifo::choose("Apple A13 GPU", Some("3")), IosFifo::Staged);
-        assert_eq!(IosFifo::choose("Apple A14 GPU", Some("3")), IosFifo::Adaptive);
-        let mode = IosFifo::choose("Apple A13 GPU", Some("1"));
-        let mut pacing = IosPacing::default();
-        let mut now = Instant::now();
-        let display = Some(60_000);
-        assert_eq!(pacing.observe(mode, now, 60, display, false, 2), 2);
-        assert_eq!(pacing.observe(mode, now, 60, display, true, 2), 1);
-        for _ in 0..4 {
-            now += Duration::from_millis(33);
-            assert_eq!(pacing.observe(mode, now, 60, display, true, 1), 1);
+    fn a13_policy_does_not_match_other_apple_devices() {
+        for name in ["Apple A130", "Apple A14 GPU", "Apple M1"] {
+            assert_eq!(IosFifo::choose(name), IosFifo::Adaptive);
         }
-        now += Duration::from_millis(33);
-        assert_eq!(pacing.observe(mode, now, 60, display, true, 1), 2);
-        pacing.pause();
-        assert_eq!(pacing.observe(mode, now, 60, display, true, 2), 2);
     }
 
     #[test]
