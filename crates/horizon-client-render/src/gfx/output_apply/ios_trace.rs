@@ -6,7 +6,7 @@ use std::time::Duration;
 // Must match Queue::with_present_probe. Keep only numbers, never a drawable.
 type Stamp = Arc<[AtomicU64; 7]>;
 const WINDOW: usize = 16;
-const KEEP: usize = 32; // separate samples for consecutive and non-consecutive frame IDs
+const KEEP: usize = 64; // separate samples for consecutive and non-consecutive frame IDs
 const LONG: u64 = 30_000_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -206,8 +206,54 @@ impl Intervals {
     }
 }
 
+// At entry to nextDrawable the staged scene has already been submitted.
+// Compare that instant with the two preceding presentedTime values, not
+// callback delivery. These are application frames, not Metal queue slots.
+#[derive(Default)]
+struct SceneLead {
+    history: [Option<(u32, u64)>; 2],
+    bins: [u32; 3],
+    unknown: u32,
+}
+
+impl SceneLead {
+    fn observe(&mut self, ctx: Context, shown: u64, reset: bool) {
+        if reset {
+            self.history = [None; 2];
+        }
+        let [older, last] = self.history;
+        let valid = shown != 0 && shown != u64::MAX;
+        self.history = [last, valid.then_some((ctx.frame, shown))];
+        if ctx.pending.is_none() {
+            return; // Direct has no staged scene before acquire.
+        }
+        let start = ctx
+            .drawable_end_ns
+            .filter(|&end| end <= shown)
+            .zip(ctx.drawable)
+            .and_then(|(end, wait)| end.checked_sub(u64::try_from(wait.as_nanos()).ok()?));
+        let (Some((a, first)), Some((b, second)), Some(start)) = (older, last, start) else {
+            self.unknown += 1;
+            return;
+        };
+        if !valid
+            || a.checked_add(1) != Some(b)
+            || b.checked_add(1) != Some(ctx.frame)
+            || first >= second
+            || second >= shown
+            || start == 0
+            || start >= shown
+        {
+            self.unknown += 1;
+            return;
+        }
+        self.bins[usize::from(start < first) + usize::from(start < second)] += 1;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DisplayTrace {
+    lead: SceneLead,
     pub(super) mode: Mode,
     pending: VecDeque<Pending>,
     previous: Option<(u32, u64)>,
@@ -279,6 +325,9 @@ impl DisplayTrace {
             self.resets += 1;
         }
         let shown = stamp[0].load(Ordering::Acquire);
+        if self.mode == Mode::Detail {
+            self.lead.observe(ctx, shown, reset);
+        }
         let phases = Phases::read(&stamp, shown);
         if let (Some(queue), Some(gpu)) = (phases.queue, phases.gpu) {
             self.detail_samples += 1;
@@ -381,6 +430,13 @@ impl DisplayTrace {
             ms((self.detail_samples > 0).then_some(self.max_gpu)),
             ms((self.valid > 0).then_some(self.max_delivery)),
         );
+        if self.mode == Mode::Detail {
+            let [one, two, ge3] = self.lead.bins;
+            log::info!(
+                "Horizon iOS scene lead: one={one} two={two} ge3={ge3} unknown={}",
+                self.lead.unknown,
+            );
+        }
         log::info!(
             "Horizon iOS drawable links: eligible_plus2={} display_ge_30ms={} comparable={} end_within_2ms={}",
             self.drawable_slow, self.drawable_slow_matched, self.drawable_comparable, self.end_near_display,
@@ -462,6 +518,41 @@ mod tests {
         stamp[0].store(shown, Ordering::Release);
         q.presented(Context { frame, ..Context::default() });
         stamp
+    }
+
+    #[test]
+    fn lead_counts_submitted_scenes_against_display_time_even_if_delivery_is_late() {
+        let mut q = DisplayTrace::new(Mode::Detail);
+        for (frame, start) in [(1, 1), (2, 5), (3, 9), (4, 20), (5, 40)] {
+            let stamp = push(&mut q, frame, u64::from(frame) * 10, frame == 1);
+            stamp[5].store(500, Ordering::Release);
+            let ctx = &mut q.pending.back_mut().unwrap().ctx;
+            ctx.pending = Some(0);
+            ctx.drawable_end_ns = Some(start + 4);
+            ctx.drawable = Some(Duration::from_nanos(4));
+        }
+        q.finish();
+        // #3: neither older frame shown; #4: one shown; #5: both shown.
+        assert_eq!(q.lead.bins, [1, 1, 1]);
+        assert_eq!(q.lead.unknown, 2);
+    }
+
+    #[test]
+    fn lead_requires_two_consecutive_displays_and_a_valid_staged_wait() {
+        let mut lead = SceneLead::default();
+        for (frame, shown) in [(1, 10), (2, 20), (3, 30), (4, u64::MAX), (5, 50),
+                               (6, 60), (8, 80), (9, 90), (10, 100), (11, 110)] {
+            let ctx = Context {
+                frame,
+                pending: (frame != 11).then_some(0),
+                drawable_end_ns: Some(if frame == 10 { 1 } else { 9 }),
+                drawable: Some(Duration::from_nanos(2)),
+                ..Context::default()
+            };
+            lead.observe(ctx, shown, frame == 3);
+        }
+        assert_eq!(lead.bins, [0; 3]);
+        assert_eq!(lead.unknown, 9);
     }
 
     #[test]
