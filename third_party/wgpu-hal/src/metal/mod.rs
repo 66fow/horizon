@@ -731,12 +731,30 @@ type PresentProbe = (Arc<[atomic::AtomicU64; 7]>, bool);
 
 #[cfg(target_os = "ios")]
 std::thread_local! {
+    static PRESENT_FLOOR: core::cell::Cell<Option<std::time::Duration>> =
+        const { core::cell::Cell::new(None) };
     static PRESENT_PROBE: core::cell::Cell<Option<PresentProbe>> =
         const { core::cell::Cell::new(None) };
 }
 
 #[cfg(target_os = "ios")]
 impl Queue {
+    /// Scope a minimum duration to exactly one synchronous, non-transactional
+    /// iOS present. No global queue state or callbacks when tracing is off.
+    pub fn with_present_floor<T>(floor: std::time::Duration, present: impl FnOnce() -> T) -> T {
+        type Slot = Option<std::time::Duration>;
+        struct Restore<'a>(&'a core::cell::Cell<Slot>, Slot);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        PRESENT_FLOOR.with(|slot| {
+            let _restore = Restore(slot, slot.replace(Some(floor)));
+            present()
+        })
+    }
+
     /// Attach only to the synchronous present on this thread. Never retain
     /// the drawable or wait for either handler from the render thread.
     pub fn with_present_probe<T>(
@@ -931,7 +949,19 @@ impl crate::Queue for Queue {
                 }
             }
             // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
+            #[cfg(target_os = "ios")]
+            let floor = PRESENT_FLOOR.take();
             if !texture.present_with_transaction {
+                #[cfg(target_os = "ios")]
+                if let Some(duration) = floor {
+                    command_buffer.presentDrawable_afterMinimumDuration(
+                        &texture.drawable,
+                        duration.as_secs_f64(),
+                    );
+                } else {
+                    command_buffer.presentDrawable(&texture.drawable);
+                }
+                #[cfg(not(target_os = "ios"))]
                 command_buffer.presentDrawable(&texture.drawable);
             }
 
