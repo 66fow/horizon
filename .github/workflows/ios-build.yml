@@ -1,5 +1,5 @@
 name: Build Horizon for iOS
-run-name: iOS ${{ inputs.profile }} / Trace ${{ inputs.present_trace }} / HUD marker ${{ inputs.hud_marker && 'on' || 'off' }}
+run-name: iOS ${{ inputs.profile }} / FIFO ${{ inputs.fifo_a13 }} / Trace ${{ inputs.present_trace }} / HUD marker ${{ inputs.hud_marker && 'on' || 'off' }}
 
 # This fork builds only when Run workflow is selected in GitHub Actions.
 on:
@@ -13,6 +13,15 @@ on:
         options:
           - standard
           - jailbreak
+      fifo_a13:
+        description: A13 FIFO (3 = two Metal frames + one staged scene, stabil allows recovery)
+        type: choice
+        required: true
+        default: 3-fixed
+        options:
+          - 3-fixed
+          - 3-stabil
+          - 2-direct
       hud_marker:
         description: Attach the GPU timestamp to the last HUD pass (does not hide FPS + Graph)
         type: boolean
@@ -144,6 +153,8 @@ jobs:
           retention-days: 7
       - name: Build Horizon iOS
         env:
+          HORIZON_IOS_FIFO: ${{ inputs.fifo_a13 == '2-direct' && '2' || '3' }}
+          HORIZON_IOS_FIFO_RECOVERY: ${{ inputs.fifo_a13 == '3-stabil' && '1' || '0' }}
           HORIZON_IOS_PRESENT_TRACE: ${{ inputs.present_trace }}
           HORIZON_IOS_HUD_MARKER: ${{ inputs.hud_marker && '1' || '0' }}
         run: |
@@ -162,7 +173,7 @@ jobs:
       - name: Upload selected IPA
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Horizon-${{ inputs.profile }}-trace-${{ inputs.present_trace }}-hud-${{ inputs.hud_marker && 'on' || 'off' }}
+          name: Horizon-${{ inputs.profile }}-fifo-${{ inputs.fifo_a13 }}-trace-${{ inputs.present_trace }}-hud-${{ inputs.hud_marker && 'on' || 'off' }}
           path: dist/*.ipa
           if-no-files-found: error
           retention-days: 3
