@@ -2157,6 +2157,7 @@ pub struct Renderer {
     multi_draw_limit: u32,
     /// Per-frame scratch, kept to avoid allocating every frame.
     visible: Vec<resident::Visible>,
+    lod_sort_scratch: Vec<lod::Visible>,
     visible_lods: Vec<lod::Visible>,
     /// The sections a shader pack's shadow camera sees (`external::ShadowView`).
     shadow_visible: Vec<resident::Visible>,
@@ -5247,8 +5248,8 @@ impl Renderer {
             #[cfg(target_os = "ios")]
             ios_fifo_mode,
             #[cfg(target_os = "ios")]
-            ios_recovery_enabled: ios_fifo_mode == output_apply::IosFifo::Staged
-                && output_apply::StagedRecovery::enabled(),
+            // No mid-stream switch between early and late drawable acquisition.
+            ios_recovery_enabled: false,
             #[cfg(target_os = "ios")]
             ios_next_drawable: None,
             #[cfg(target_os = "ios")]
@@ -5468,6 +5469,7 @@ impl Renderer {
             multi_draw_limit,
             visible: Vec::new(),
             visible_lods: Vec::new(),
+            lod_sort_scratch: Vec::new(),
             shadow_visible: Vec::new(),
             translucent_draws: Vec::new(),
             origins: Vec::new(),
@@ -6659,6 +6661,17 @@ impl Renderer {
     /// Returns what is left of the frame's `COMPACT_BUDGET`.
     fn compact_arena(&mut self) -> u64 {
         let mut budget = COMPACT_BUDGET;
+        #[cfg(target_os = "ios")]
+        if self.ios_fifo_mode == output_apply::IosFifo::Staged
+            && self.surface.is_some()
+            && (self.section_copy_bytes >= SECTION_UPLOAD_CHUNK
+                || self.ios_fifo_stage.throttle_moves())
+        {
+            // Don't stack 32 MiB of maintenance on a bulk upload or a late
+            // frame. Keep progress on closed pages, but don't start another
+            // translucent shrink until the full budget is available again.
+            budget = SECTION_UPLOAD_CHUNK;
+        }
         if self.arena.closing().is_none()
             && let Some(page) = self.arena.sparsest()
         {
@@ -6667,6 +6680,10 @@ impl Renderer {
         let Some(page) = self.arena.closing() else {
             return budget;
         };
+        #[cfg(target_os = "ios")]
+        if budget < COMPACT_BUDGET && let Some(stats) = &mut self.ios_fifo_capture {
+            stats.compact_throttled += 1;
+        }
         let encoder = self.section_copies.get_or_insert_with(|| {
             self.device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -8778,7 +8795,7 @@ impl Renderer {
                 );
                 stats.drawable_end_ns = end;
                 (frame, wait)
-            } else if self.ios_recovery_enabled {
+            } else if self.ios_fifo_mode == output_apply::IosFifo::Staged {
                 wgpu::hal::metal::Surface::time_next_drawable(|| surface.get_current_texture())
             } else {
                 (surface.get_current_texture(), None)
@@ -8792,6 +8809,8 @@ impl Renderer {
             Surface::Success(frame) => (frame, false),
             Surface::Suboptimal(frame) => (frame, true),
             other => {
+                #[cfg(target_os = "ios")]
+                self.ios_fifo_stage.reset_recovery();
                 self.refusal = Some(match other {
                     Surface::Timeout => NotDrawn::AcquireTimeout,
                     Surface::Occluded => NotDrawn::Occluded,
@@ -9600,7 +9619,11 @@ impl Renderer {
                 f32::from(u8::from(hdr_gain)),
             ],
             hdr_settings,
-            view_origin: [0.0; 4],
+            view_origin: if self.lods.is_empty() {
+                [0.0; 4]
+            } else {
+                [0.0, 0.0, 0.0, lod::overlap_radius(frame.detail_distance)]
+            },
             world_view: [0.0; 4],
         };
         self.uploads
@@ -9872,7 +9895,8 @@ impl Renderer {
                     .iter()
                     .filter_map(|(&key, tile)| tile.visible(key, camera, &view, now)),
             );
-            visible_lods.sort_unstable_by_key(|v| (v.distance, v.key));
+            crate::lod::trace::listed(visible_lods.iter().map(|v| v.key));
+            lod::sort_visible(&mut visible_lods, &mut self.lod_sort_scratch);
         }
         let mut shadow_visible = std::mem::take(&mut self.shadow_visible);
         shadow_visible.clear();
@@ -10423,31 +10447,16 @@ impl Renderer {
                 ));
             }
         }
-        // Near water and distant water share one back-to-front draw order.
-        if self.translucent_draws.len() > section_translucent {
-            // Distant water goes after the near chunks', and replaced tiles' after all: each is a
-            // hair behind the one before, so depth leaves it only where that one has none. Back to
-            // front together, a far tile's water under a near chunk's (one fading in, or brought
-            // into view by a longer render distance) blended twice and looked opaque. The cost: far
-            // water just behind near water shows no surface of its own there.
-            let tier = |instance: usize| match instance.checked_sub(visible.len()) {
-                None => 0,
-                Some(tile) if visible_lods[tile].old => 2,
-                Some(_) => 1,
-            };
-            self.translucent_draws
-                .sort_unstable_by_key(|&(distance, instance, ..)| {
-                    (
-                        tier(instance),
-                        std::cmp::Reverse(distance),
-                        std::cmp::Reverse(instance),
-                    )
-                });
-        }
-        for &(_, _, draw, pages) in &self.translucent_draws {
-            self.draws.push(draw);
-            self.draw_pages.push(pages);
-        }
+        let (sections, tiles) = self.translucent_draws.split_at(section_translucent);
+        lod::emit_water(
+            sections,
+            tiles,
+            |&(_, instance, ..)| visible_lods[instance - visible.len()].old,
+            |&(_, _, draw, pages)| {
+                self.draws.push(draw);
+                self.draw_pages.push(pages);
+            },
+        );
         self.translucency_cursor += budget;
         let translucent_draws = self.draws.len() as u32 - solid_draws;
         let section_draws = self.draws.len();
@@ -14356,7 +14365,7 @@ impl Renderer {
             // before polling readbacks or running any completion callbacks.
             crate::spans::time("present", || {
                 #[cfg(target_os = "ios")]
-                self.present_profiled(drawable);
+                self.present_profiled(drawable, false);
                 #[cfg(not(target_os = "ios"))]
                 self.queue.present(drawable);
             });
@@ -14492,7 +14501,7 @@ impl Renderer {
             }
             crate::spans::time("present", || {
                 #[cfg(target_os = "ios")]
-                self.present_profiled(surface_frame);
+                self.present_profiled(surface_frame, staged.is_some() && !reconfigure);
                 #[cfg(not(target_os = "ios"))]
                 self.queue.present(surface_frame);
             });
