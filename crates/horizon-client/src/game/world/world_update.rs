@@ -431,6 +431,14 @@ impl Game<'_> {
                 // time, more with a backlog, at most 2 ms; at least one goes): a burst
                 // of finished meshes spreads over frames, nearest first.
                 let auto = (!budgeted).then(|| self.upload_pace.budget(pending.len(), arriving));
+                // Only shape automatic bursts. Keep the small immediate path, explicit
+                // user budgets, and the nearest-first queue (including oversized meshes).
+                #[cfg(target_os = "ios")]
+                let budget = if budgeted {
+                    budget
+                } else {
+                    renderer.ios_auto_upload_bytes(arriving, pending.len())
+                };
                 let started = Instant::now();
                 let upload_span = horizon_client::spans::guard("upload_queue");
                 while !pending.is_empty() {
@@ -444,6 +452,10 @@ impl Game<'_> {
                     };
                     let size = horizon_client::streaming::upload_mesh_bytes(mesh);
                     if budget > 0 && bytes > 0 && bytes + size > budget {
+                        #[cfg(target_os = "ios")]
+                        if !budgeted {
+                            renderer.ios_upload_deferred();
+                        }
                         break;
                     }
                     let (key, mesh) = pending.pop_nearest().expect("checked above");
