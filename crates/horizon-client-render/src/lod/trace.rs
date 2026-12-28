@@ -26,12 +26,16 @@ static TRACE: LazyLock<Option<Mutex<Trace>>> = LazyLock::new(|| {
 });
 
 impl Trace {
+    fn clock_us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+
     fn push(&mut self, stage: &'static str, key: TileKey, value: u64) {
         if self.events.len() == 65536 {
             self.dropped += 1;
             return;
         }
-        let us = self.start.elapsed().as_micros() as u64;
+        let us = self.clock_us();
         self.events
             .push((us, stage, key.x, key.z, key.level, value));
     }
@@ -59,13 +63,6 @@ pub fn enabled() -> bool {
     TRACE.is_some()
 }
 
-/// The same time domain as the request log and the status reply.
-pub(crate) fn clock_us() -> u64 {
-    TRACE.as_ref().map_or(0, |trace| {
-        trace.lock().unwrap().start.elapsed().as_micros() as u64
-    })
-}
-
 pub(crate) fn clear_view() {
     if let Some(trace) = TRACE.as_ref() {
         trace.lock().unwrap().waiting.clear();
@@ -88,7 +85,7 @@ pub(crate) fn listed(keys: impl Iterator<Item = TileKey>) {
 pub fn drain() -> Option<(u64, usize, Vec<Event>)> {
     let mut t = TRACE.as_ref()?.lock().unwrap();
     Some((
-        t.start.elapsed().as_micros() as u64,
+        t.clock_us(),
         std::mem::take(&mut t.dropped),
         std::mem::take(&mut t.events),
     ))
