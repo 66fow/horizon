@@ -168,6 +168,7 @@ pub(super) struct FifoStage {
     unavailable: bool,
     pub(super) recovery: StagedRecovery,
     cadence: ios_pacing::Cadence,
+    last_staged: bool,
 }
 
 #[cfg(target_os = "ios")]
@@ -178,6 +179,7 @@ impl FifoStage {
 
     pub(super) fn reset_recovery(&mut self) {
         self.recovery = StagedRecovery::default();
+        self.last_staged = false;
         self.cadence.pause();
     }
 
@@ -385,6 +387,8 @@ struct MetalFrame {
     scene: Arc<std::sync::atomic::AtomicU64>,
     scene_gpu: Arc<std::sync::atomic::AtomicU64>,
     copy: Arc<std::sync::atomic::AtomicU64>,
+    pace: ios_pacing::Pace,
+    pressure: bool,
     pending_copies: u8,
     scene_at_acquire: bool,
 }
@@ -395,6 +399,8 @@ impl MetalFrame {
         self.frame = 0;
         self.gap = None;
         self.drawable = None;
+        self.pace = ios_pacing::Pace::Paused;
+        self.pressure = false;
         self.pending_copies = 0;
         self.scene_at_acquire = false;
         for stamp in [&mut self.scene, &mut self.copy, &mut self.scene_gpu] {
@@ -420,7 +426,7 @@ impl MetalFrame {
         log::info!(
             "Horizon iOS Metal history: gap_frame={} frame={} gap_ms={} drawable_ms={} \
              scene_callback_ms={} copy_callback_ms={} prior_copies_pending={} \
-             scene_done_by_acquire_end={} scene_gpu_ms={}",
+             scene_done_by_acquire_end={} scene_gpu_ms={} pace={:?} hinted={} pressure={}",
             gap_frame,
             self.frame,
             ms(self.gap),
@@ -430,6 +436,9 @@ impl MetalFrame {
             self.pending_copies,
             self.scene_at_acquire,
             callback(&self.scene_gpu),
+            self.pace,
+            self.pace == ios_pacing::Pace::Hinted,
+            self.pressure,
         );
     }
 }
@@ -584,6 +593,8 @@ pub(super) struct FifoCapture {
     pressure_frames: u32,
     #[cfg(target_os = "ios")]
     upload_breaks: u32,
+    #[cfg(target_os = "ios")]
+    upload_time_breaks: u32,
     #[cfg(target_os = "ios")]
     pub(super) compact_throttled: u32,
     #[cfg(target_os = "ios")]
@@ -746,6 +757,8 @@ impl FifoCapture {
                 pending: staged.then_some(current.pending_copies),
                 scene_done: staged.then_some(current.scene_at_acquire),
                 decision: self.recovery.last,
+                pace: current.pace,
+                pressure: current.pressure,
             });
         }
         if let Some(previous) = self.previous.replace(now) {
@@ -785,11 +798,22 @@ pub(super) struct TouchTimings {
 
 #[cfg(target_os = "ios")]
 impl Renderer {
-    pub fn ios_auto_upload_bytes(&self, arriving: bool, pending: usize) -> u64 {
+    pub fn ios_auto_upload_budget(
+        &self,
+        arriving: bool,
+        pending: usize,
+        normal: Duration,
+    ) -> (Duration, u64) {
         if self.ios_fifo_mode == IosFifo::Staged && self.surface.is_some() {
-            self.ios_fifo_stage.cadence.upload_bytes(arriving, pending)
+            self.ios_fifo_stage.cadence.upload_budget(arriving, pending, normal)
         } else {
-            0
+            (normal, 0)
+        }
+    }
+
+    pub fn ios_upload_time_reached(&mut self) {
+        if let Some(stats) = &mut self.ios_fifo_capture {
+            stats.upload_time_breaks += 1;
         }
     }
 
@@ -892,7 +916,7 @@ impl Renderer {
             self.ios_fifo_mode,
         );
         log::info!(
-            "Horizon iOS capture: stabil_a13=1 fifo3_trial=1 sync_a13=1 trace={mode:?} gpu_detail={gpu_detail} hud_marker_enabled={} recovery_enabled={}",
+            "Horizon iOS capture: stabil_a13=1 fifo3_trial=1 sync_a13=1 sync_rev=2 trace={mode:?} gpu_detail={gpu_detail} hud_marker_enabled={} recovery_enabled={}",
             super::ios_hud_marker_enabled(), self.ios_recovery_enabled,
         );
     }
@@ -911,13 +935,14 @@ impl Renderer {
             stats.recovery_frames,
         );
         log::info!(
-            "Horizon iOS sync: hinted={} pressure_frames={} upload_breaks={} compact_throttled={} backed_off={} floor_ms={:.1}",
+            "Horizon iOS sync: hinted={} pressure_frames={} upload_breaks={} compact_throttled={} backed_off={} floor_ms={:.1} upload_time_breaks={}",
             stats.paced,
             stats.pressure_frames,
             stats.upload_breaks,
             stats.compact_throttled,
             self.ios_fifo_stage.cadence.backed_off(),
             ms(ios_pacing::FLOOR),
+            stats.upload_time_breaks,
         );
         stats.recovery.log();
         stats.graph.events.sort_unstable_by_key(|e| e.0);
@@ -1004,6 +1029,7 @@ impl Renderer {
     }
 
     pub(super) fn present_profiled(&mut self, drawable: wgpu::SurfaceTexture, staged: bool) {
+        self.ios_fifo_stage.last_staged = staged && self.acquired_at.is_some();
         let paced = if let (true, Some(acquired)) = (staged, self.acquired_at) {
             let now = Instant::now();
             self.ios_fifo_stage.cadence.present(
@@ -1016,8 +1042,13 @@ impl Renderer {
             false
         };
         if let Some(stats) = &mut self.ios_fifo_capture {
+            let cadence = &self.ios_fifo_stage.cadence;
+            // Keep N's choice with N, not with the acquire that stalls at N+2.
+            let current = &mut stats.history[0];
+            current.pace = cadence.state();
+            current.pressure = cadence.under_pressure();
             stats.paced += u32::from(paced);
-            stats.pressure_frames += u32::from(staged && self.ios_fifo_stage.cadence.under_pressure());
+            stats.pressure_frames += u32::from(current.pressure);
         }
         let present = || {
             let send = || self.queue.present(drawable);
@@ -1125,11 +1156,15 @@ impl Renderer {
                     trace.reset_hz += 1;
                 }
             }
-            self.ios_fifo_stage.reset_recovery();
+            // Reset the legacy direct trial independently. A terrain load is
+            // still a series of consecutive staged frames, unlike a pause.
+            self.ios_fifo_stage.recovery = StagedRecovery::default();
         }
         let current = self.config.desired_maximum_frame_latency;
+        let staged = self.ios_fifo_stage.last_staged && current == 2;
         self.ios_fifo_stage.cadence.enable(
-            playing && self.ios_fifo_mode == IosFifo::Staged && current == 2,
+            staged && playing,
+            staged && matches!(paused_by, Some(super::IosFifoPause::Unsettled)),
             refresh_millihertz,
         );
         let desired = self.ios_pacing.observe(
