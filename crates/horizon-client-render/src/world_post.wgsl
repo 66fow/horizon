@@ -27,8 +27,11 @@ fn luma(c: vec3<f32>) -> f32 {
 
 // FXAA 3.11 (console quality): blend along the local edge direction.
 @fragment fn fs_fxaa(in: PostOut) -> @location(0) vec4<f32> {
+    return fxaa_color(in, textureSampleLevel(world, world_sampler, in.uv, 0.0));
+}
+
+fn fxaa_color(in: PostOut, centre: vec4<f32>) -> vec4<f32> {
     let texel = 1.0 / vec2<f32>(textureDimensions(world));
-    let centre = textureSampleLevel(world, world_sampler, in.uv, 0.0);
     let rgb_m = centre.rgb;
     let nw = luma(textureSampleLevel(world, world_sampler, in.uv + vec2(-0.5, -0.5) * texel, 0.0).rgb);
     let ne = luma(textureSampleLevel(world, world_sampler, in.uv + vec2(0.5, -0.5) * texel, 0.0).rgb);
@@ -63,8 +66,15 @@ override sharpness: f32 = 0.85;
 
 @fragment fn fs_sharpen(in: PostOut) -> @location(0) vec4<f32> {
     let size = vec2<i32>(textureDimensions(world));
-    let p = clamp(vec2<i32>(in.uv * vec2<f32>(size)), vec2(0), size - 1);
-    let centre = textureLoad(world, p, 0);
+    let p = sharpen_pixel(in.uv, size);
+    return sharpen_color(p, size, textureLoad(world, p, 0));
+}
+
+fn sharpen_pixel(uv: vec2<f32>, size: vec2<i32>) -> vec2<i32> {
+    return clamp(vec2<i32>(uv * vec2<f32>(size)), vec2(0), size - 1);
+}
+
+fn sharpen_color(p: vec2<i32>, size: vec2<i32>, centre: vec4<f32>) -> vec4<f32> {
     let c = centre.rgb;
     let n = textureLoad(world, clamp(p + vec2(0, -1), vec2(0), size - 1), 0).rgb;
     let s = textureLoad(world, clamp(p + vec2(0, 1), vec2(0), size - 1), 0).rgb;
@@ -89,6 +99,44 @@ struct Taa {
     jitter: vec4<f32>,
 };
 @group(0) @binding(2) var history: texture_2d<f32>;
+
+// Short exposure: two real world frames at the same UV. The output never feeds
+// either input. Both use the engine's gamma encoding, including HDR above white.
+override previous_share: f32 = 0.0;
+
+fn frame_blend(current: vec4<f32>, previous: vec4<f32>) -> vec4<f32> {
+    return vec4(mix(current.rgb, previous.rgb, vec3<f32>(previous_share)), current.a);
+}
+
+@fragment fn fs_blend(in: PostOut) -> @location(0) vec4<f32> {
+    let current = textureSampleLevel(world, world_sampler, in.uv, 0.0);
+    let previous = textureSampleLevel(history, world_sampler, in.uv, 0.0);
+    return frame_blend(current, previous);
+}
+
+// The previous frame hasn't passed through FXAA or sharpening. Don't dilute
+// the current filter on still pixels. Reuse the centre tap of that filter.
+fn filtered_blend(raw: vec4<f32>, filtered: vec4<f32>, previous: vec4<f32>) -> vec4<f32> {
+    if all(raw.rgb == previous.rgb) {
+        return filtered;
+    }
+    return frame_blend(filtered, previous);
+}
+
+@fragment fn fs_blend_fxaa(in: PostOut) -> @location(0) vec4<f32> {
+    let centre = textureSampleLevel(world, world_sampler, in.uv, 0.0);
+    let previous = textureSampleLevel(history, world_sampler, in.uv, 0.0);
+    return filtered_blend(centre, fxaa_color(in, centre), previous);
+}
+
+@fragment fn fs_blend_sharpen(in: PostOut) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(textureDimensions(world));
+    let p = sharpen_pixel(in.uv, size);
+    let centre = textureLoad(world, p, 0);
+    let previous = textureLoad(history, p, 0);
+    return filtered_blend(centre, sharpen_color(p, size, centre), previous);
+}
+
 // The world's depth as an unfilterable float texture: naga's GLSL backend
 // cannot emit `textureLoad` from a depth texture, and a depth view bound as
 // `TextureSampleType::Float { filterable: false }` gives the same texel on
