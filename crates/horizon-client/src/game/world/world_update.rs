@@ -426,25 +426,27 @@ impl Game<'_> {
                     (0, 0)
                 };
                 let (mut count, mut bytes) = (0, 0u64);
-                // Without the player's budgets, uploads stop once they took this
-                // frame's share (`UploadPace::budget`: a quarter of the recent frame
-                // time, more with a backlog, at most 2 ms; at least one goes): a burst
-                // of finished meshes spreads over frames, nearest first.
+                // Keep the nearest mesh moving even when it alone exceeds a
+                // budget. Automatic terrain arrival normally gets up to 6 ms.
                 let auto = (!budgeted).then(|| self.upload_pace.budget(pending.len(), arriving));
                 // Only shape automatic bursts. Keep the small immediate path, explicit
                 // user budgets, and the nearest-first queue (including oversized meshes).
                 #[cfg(target_os = "ios")]
-                let budget = if budgeted {
-                    budget
+                let (auto, budget) = if let Some(normal) = auto {
+                    let (time, bytes) = renderer.ios_auto_upload_budget(arriving, pending.len(), normal);
+                    (Some(time), bytes)
                 } else {
-                    renderer.ios_auto_upload_bytes(arriving, pending.len())
+                    (None, budget)
                 };
                 let started = Instant::now();
                 let upload_span = horizon_client::spans::guard("upload_queue");
                 while !pending.is_empty() {
-                    if (limit > 0 && count >= limit)
-                        || auto.is_some_and(|time| count > 0 && started.elapsed() >= time)
-                    {
+                    if limit > 0 && count >= limit {
+                        break;
+                    }
+                    if auto.is_some_and(|time| count > 0 && started.elapsed() >= time) {
+                        #[cfg(target_os = "ios")]
+                        renderer.ios_upload_time_reached();
                         break;
                     }
                     let Some((_, mesh)) = pending.peek_nearest() else {
