@@ -7,10 +7,26 @@ use std::time::{Duration, Instant};
 // variations in the scan interval cannot turn 60 Hz into a 30 FPS target.
 pub(super) const FLOOR: Duration = Duration::from_millis(15);
 const STEADY: u8 = 6;
+const HOLD: u8 = 8;
+
+// Snapshot at submission. Presentation callbacks and GPU samples arrive later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Pace {
+    #[default]
+    Paused,
+    Loading,
+    Warmup,
+    Hinted,
+    Resync,
+    Hold,
+    Backoff,
+}
 
 #[derive(Default)]
 pub(super) struct Cadence {
     allowed: bool,
+    loading: bool,
+    resync: bool,
     last: Option<Instant>,
     steady: u8,
     // Associate a slow drawable with the hint TWO presents back, not the
@@ -23,17 +39,45 @@ pub(super) struct Cadence {
 impl Cadence {
     pub(super) fn pause(&mut self) {
         self.allowed = false;
+        self.loading = false;
+        self.resync = false;
         self.last = None;
         self.steady = 0;
         self.flight = 0;
         self.pressure = 0;
     }
 
-    pub(super) fn enable(&mut self, playing: bool, hz: Option<u32>) {
-        if playing && matches!(hz, Some(59_000..=61_000)) {
-            self.allowed = true;
-        } else {
+    pub(super) fn enable(&mut self, playing: bool, loading: bool, hz: Option<u32>) {
+        if !(playing || loading) || !matches!(hz, Some(59_000..=61_000)) {
             self.pause();
+            return;
+        }
+        // During terrain arrival, observe stalls without requesting a floor.
+        // Never carry a hint or an isolated-miss shortcut across a transition.
+        if self.loading != loading {
+            self.steady = 0;
+            self.flight = 0;
+            self.resync = false;
+        }
+        self.allowed = playing && !loading;
+        self.loading = loading;
+    }
+
+    pub(super) fn state(&self) -> Pace {
+        if self.loading {
+            Pace::Loading
+        } else if !self.allowed {
+            Pace::Paused
+        } else if self.backed_off() {
+            Pace::Backoff
+        } else if self.flight & 1 != 0 {
+            Pace::Hinted
+        } else if self.resync {
+            Pace::Resync
+        } else if self.under_pressure() {
+            Pace::Hold
+        } else {
+            Pace::Warmup
         }
     }
 
@@ -44,16 +88,29 @@ impl Cadence {
     // Only queued, automatic uploads use this limit. Ease off the cap as
     // the queue grows; under sustained load let the existing time budget
     // drain it. A single oversized nearest mesh must always make progress.
-    pub(super) fn upload_bytes(&self, arriving: bool, pending: usize) -> u64 {
-        if !arriving && !self.under_pressure() {
-            return 0;
-        }
-        match pending {
-            0..=255 => 4 << 20,
-            256..=511 => 8 << 20,
-            512..=1023 => 16 << 20,
-            _ => 0,
-        }
+    pub(super) fn upload_budget(
+        &self,
+        arriving: bool,
+        pending: usize,
+        normal: Duration,
+    ) -> (Duration, u64) {
+        let scale: u64 = match pending {
+            0..=255 => 1,
+            256..=511 => 2,
+            512..=1023 => 4,
+            _ => return (normal, 0),
+        };
+        // Arrival can normally spend 6 ms in one frame. Bound time as well as
+        // bytes: many small meshes can exhaust the former before the latter.
+        let (us, mib) = if self.under_pressure() {
+            (750, 1)
+        } else if self.loading || (self.allowed && arriving) {
+            (1_500, 2)
+        } else {
+            // Original byte guard before the first observation / outside play.
+            return (normal, if arriving { (4 * scale) << 20 } else { 0 });
+        };
+        (normal.min(Duration::from_micros(us * scale)), (mib * scale) << 20)
     }
 
     pub(super) fn under_pressure(&self) -> bool {
@@ -68,31 +125,53 @@ impl Cadence {
         wait: Option<Duration>,
         held: Duration,
     ) -> bool {
+        let was_quiet = !self.under_pressure();
         self.pressure = self.pressure.saturating_sub(1);
-        if !self.allowed {
+        if !self.allowed && !self.loading {
             return false;
         }
         let gap = self.last.replace(now).map(|at| now.saturating_duration_since(at));
         let Some((gap, wait)) = gap.zip(wait) else {
             self.steady = 0;
             self.flight = 0;
+            self.resync = false;
+            if wait.is_some_and(|w| w >= Duration::from_millis(22)) {
+                self.pressure = HOLD;
+            }
             return false;
         };
         let ms = Duration::from_millis;
         let delayed = gap >= ms(24) || wait >= ms(22);
+        let miss = delayed && wait >= ms(20) && wait >= gap * 3 / 4;
         if delayed {
-            self.pressure = 8;
+            // Only an isolated lost refresh after two paced presents qualifies.
+            // Drain both Metal slots and see one more on-time frame before reuse.
+            self.resync = was_quiet && self.flight == 3 && miss
+                && (ms(30)..=ms(37)).contains(&gap) && held < ms(2);
+            self.pressure = HOLD;
+        }
+        if self.loading {
+            return false;
         }
         if self.flight & 2 != 0 && !self.backed_off() {
-            let miss = delayed && wait >= ms(20) && wait >= gap * 3 / 4;
             self.misses = (self.misses << 1) | u32::from(miss);
         }
         if (ms(13)..=ms(20)).contains(&gap) && wait >= ms(2) && held < ms(2) {
             self.steady = self.steady.saturating_add(1);
         } else {
             self.steady = 0;
+            if !delayed {
+                self.resync = false;
+            }
         }
-        let pace = self.steady >= STEADY && !self.under_pressure() && !self.backed_off();
+        // Keep the full work throttle even when a clean cadence returns early.
+        self.resync &= self.pressure != 0;
+        let ready = if self.resync {
+            self.steady >= 3
+        } else {
+            self.steady >= STEADY && !self.under_pressure()
+        };
+        let pace = ready && !self.backed_off();
         self.flight = ((self.flight & 1) << 1) | u8::from(pace);
         pace
     }
@@ -111,7 +190,7 @@ mod tests {
     impl Replay {
         fn open() -> Self {
             let mut cadence = Cadence::default();
-            cadence.enable(true, Some(60_000));
+            cadence.enable(true, false, Some(60_000));
             Self { clock: Instant::now(), cadence }
         }
 
@@ -134,11 +213,11 @@ mod tests {
         assert!(FLOOR < D::from_secs_f64(1.0 / 61.0));
         for (playing, hz) in [(false, Some(60_000)), (true, None), (true, Some(120_000))] {
             r.stable();
-            r.cadence.enable(playing, hz);
+            r.cadence.enable(playing, false, hz);
             for _ in 0..20 {
                 assert!(!r.frame(16_667, 13_300));
             }
-            r.cadence.enable(true, Some(59_940));
+            r.cadence.enable(true, false, Some(59_940));
             assert!(!r.frame(16_667, 13_300));
         }
         r.stable();
@@ -184,23 +263,87 @@ mod tests {
         }
         assert!(r.cadence.backed_off());
         r.cadence.pause();
-        r.cadence.enable(true, Some(60_000));
+        r.cadence.enable(true, false, Some(60_000));
         for _ in 0..90 {
             assert!(!r.frame(16_667, 13_300));
         }
     }
 
     #[test]
+    fn isolated_drawable_miss_relocks_after_three_clean_frames_but_keeps_work_bounded() {
+        let mut r = Replay::open();
+        r.stable();
+        assert_eq!(r.cadence.state(), Pace::Hinted);
+        // Sync A13 #24684 displayed late; #24686 stalled in nextDrawable.
+        assert!(!r.frame(33_424, 29_356));
+        assert_eq!(r.cadence.state(), Pace::Resync);
+        assert!(!r.frame(16_667, 13_300));
+        assert!(!r.frame(16_667, 13_300));
+        assert!(r.frame(16_667, 13_300));
+        assert_eq!(r.cadence.state(), Pace::Hinted);
+        assert!(r.cadence.under_pressure());
+        // A second miss inside the guard is no longer isolated.
+        assert!(!r.frame(33_446, 29_816));
+        assert_eq!(r.cadence.state(), Pace::Hold);
+        for _ in 0..7 {
+            assert!(!r.frame(16_667, 13_300));
+        }
+        assert!(r.frame(16_667, 13_300));
+    }
+
+    #[test]
+    fn fast_catchup_and_late_wake_cancel_early_relock() {
+        for (gap, wait) in [(4_000, 60), (33_200, 3_000), (16_600, 800)] {
+            let mut r = Replay::open();
+            r.stable();
+            assert!(!r.frame(33_333, 30_000));
+            assert!(!r.frame(gap, wait));
+            assert_eq!(r.cadence.state(), Pace::Hold);
+            for _ in 0..5 {
+                assert!(!r.frame(16_667, 13_300));
+            }
+            r.stable();
+        }
+    }
+
+    #[test]
+    fn terrain_arrival_observes_pressure_without_arming_a_floor_or_poisoning_backoff() {
+        let mut r = Replay::open();
+        r.stable();
+        for (gap, wait) in [(66_412, 56_034), (16_689, 11_327), (33_619, 30_011), (83_422, 77_202)] {
+            r.cadence.enable(false, true, Some(60_000));
+            assert!(!r.frame(gap, wait));
+            assert_eq!(r.cadence.state(), Pace::Loading);
+            assert!(r.cadence.under_pressure());
+        }
+        r.cadence.enable(true, false, Some(60_000));
+        assert!(!r.cadence.backed_off());
+        assert!(!r.frame(16_667, 13_300));
+        assert!(r.cadence.under_pressure());
+        r.stable();
+        r.cadence.enable(false, true, None);
+        assert!(!r.frame(33_333, 30_000));
+        assert_eq!(r.cadence.state(), Pace::Paused);
+        assert!(!r.cadence.under_pressure());
+    }
+
+    #[test]
     fn mesh_bursts_have_an_escape_for_large_queues() {
         let mut r = Replay::open();
-        assert_eq!(r.cadence.upload_bytes(false, 100), 0);
-        assert!(r.cadence.upload_bytes(true, 100) > 0);
+        let normal = D::from_millis(2);
+        let join = D::from_millis(6);
+        assert_eq!(r.cadence.upload_budget(false, 100, normal), (normal, 0));
+        let entry = r.cadence.upload_budget(true, 100, join);
+        assert!(entry.0 < join && entry.1 > 0);
         r.stable();
         r.frame(50_194, 46_552);
-        let small = r.cadence.upload_bytes(false, 100);
-        assert!(small > 0 && small < r.cadence.upload_bytes(false, 700));
-        assert_eq!(r.cadence.upload_bytes(true, 1024), 0);
+        let small = r.cadence.upload_budget(false, 100, normal);
+        assert!(small.0 < entry.0 && small.1 < entry.1);
+        assert!(small.1 > 0 && small.1 < r.cadence.upload_budget(false, 700, normal).1);
+        assert_eq!(r.cadence.upload_budget(true, 1024, join), (join, 0));
+        let short = D::from_micros(250);
+        assert_eq!(r.cadence.upload_budget(false, 100, short).0, short);
         r.stable();
-        assert_eq!(r.cadence.upload_bytes(false, 100), 0);
+        assert_eq!(r.cadence.upload_budget(false, 100, normal), (normal, 0));
     }
 }
