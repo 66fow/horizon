@@ -5865,6 +5865,7 @@ impl Renderer {
     /// the same device (it takes `spare_surface`).
     #[horizon_mod_api_macros::replaceable]
     pub fn release_surface(&mut self) {
+        self.world_post.release_blend_targets();
         self.frame_gen.stop();
         self.stop_display_reader();
         self.queue.wait();
@@ -5993,6 +5994,7 @@ impl Renderer {
             return;
         }
         let max = self.device.limits().max_texture_dimension_2d;
+        self.world_post.release_blend_targets();
         self.suspended = !drawable_size(width, height, max);
         if self.suspended {
             #[cfg(target_os = "ios")]
@@ -6952,6 +6954,8 @@ impl Renderer {
     }
     /// Drops every section, for a level whose chunks hold `layout`.
     pub fn clear_sections(&mut self, layout: crate::chunk::ColumnLayout) {
+        // World changes can keep exactly the same camera, FOV and window size.
+        self.world_post.release_blend_targets();
         if let Some(copies) = &mut self.capture_copies {
             *copies = capture::Copies::default();
         }
@@ -7498,6 +7502,10 @@ impl Renderer {
 
     pub fn frame_generation_share(&self) -> Option<f32> {
         self.frame_gen.made_share
+    }
+    /// Previous frame's share of the world image. Apply after set_world_post.
+    pub fn set_frame_blending(&mut self, percent: u32) {
+        self.world_post.set_frame_blending(&self.device, percent);
     }
     /// Frame generation on or off (FSR 3.1's frame interpolation).
     pub fn set_frame_generation(&mut self, on: bool) {
@@ -8728,6 +8736,9 @@ impl Renderer {
             Some(size) => self.draw_scaled_frame(frame, size),
             None => self.draw_frame(frame, None, self.output),
         };
+        if !matches!(rendered, Ok(true)) {
+            self.world_post.interrupt_blend();
+        }
         #[cfg(target_os = "ios")]
         if !matches!(rendered, Ok(true)) {
             self.acquired_at = None;
@@ -8883,6 +8894,8 @@ impl Renderer {
     /// keeps its layout at a larger scale, and the world is drawn at `size` (a Resolution
     /// Scale below 100% stays as low). The window keeps its last frame.
     fn draw_scaled_frame(&mut self, frame: &Frame, size: [u32; 2]) -> Result<bool> {
+        // Leave room for the capture's larger attachments before allocating them.
+        self.world_post.release_blend_targets();
         let window = [self.config.width, self.config.height];
         let mut config = self.config.clone();
         [config.width, config.height] = size;
@@ -9008,9 +9021,13 @@ impl Renderer {
             self.frame_given_up();
         }
         if std::mem::take(&mut self.frame_lost) {
+            self.world_post.interrupt_blend();
             self.upload_again();
         }
         // A GUI-only interval interrupts world history even if the surface refuses its frame.
+        if frame.title || (frame.gui_only && !self.gui_only) {
+            self.world_post.release_blend_targets();
+        }
         if frame.gui_only && !self.gui_only {
             self.world_post.reset_temporal_sequence();
             self.reset_shader_pack_history();
@@ -10747,6 +10764,22 @@ impl Renderer {
         let scaled = self
             .world_post
             .prepare(&self.device, world_window, world_always, pack_post);
+        // Only engine world frames. Leave the existing window depth, scale,
+        // frame pacing and staged drawable ownership alone.
+        let blend_color = self.world_post.prepare_blend(
+            &self.device,
+            world_window,
+            frame,
+            landing,
+            !frame.title
+                && !pack_reads_world
+                && hdr_lighting
+                && !fg
+                && frame.menu_blur.is_none()
+                && self.frame_export.is_none()
+                && self.screenshot.is_none()
+                && checks.is_none(),
+        );
         // GameRenderer.useImprovedTransparency. A shader pack keeps its own
         // path. Without the room for its targets (#13624) this frame draws translucent things
         // the ordinary way.
@@ -11681,6 +11714,7 @@ impl Renderer {
             Some((color, depth)) => (color, depth),
             None => (&view_target, self.depth.as_ref().expect(WINDOW_DEPTH)),
         };
+        let world_view = blend_color.as_ref().unwrap_or(world_view);
         // GPU culling's occlusion test splits the world pass and shares `cull`'s Hi-Z pyramid.
         let gpu_occluding = gpu_frame && self.gpu_culling.as_ref().is_some_and(|g| g.occluding());
         if (culling || gpu_occluding)
@@ -11694,6 +11728,7 @@ impl Renderer {
         let hand_in_world = (frame.hand.len() / 4) > 0
             && !pack_draws_hand
             && scaled.is_none()
+            && blend_color.is_none()
             && self.hdr.is_none()
             // Frame generation draws the hand over the real and the made frame after the world.
             && fg_frames.is_none()
@@ -13884,7 +13919,7 @@ impl Renderer {
             };
             let onto = (&view_target, &target_texture, generated);
             fg_made = self.draw_generated(&mut encoder, frame, &camera, &overlay, onto);
-        } else if scaled.is_some() {
+        } else if scaled.is_some() || blend_color.is_some() {
             self.world_post.finish(
                 &mut self.uploads,
                 &mut encoder,
