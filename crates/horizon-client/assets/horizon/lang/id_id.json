@@ -145,6 +145,8 @@
   "Fills the screen (borderless).": "Memenuhi layar (tanpa batas/borderless).",
   "Fog": "Kabut",
   "Follow the controller, or always show one family's buttons.": "Ikuti kontroler, atau selalu tampilkan tombol satu keluarga.",
+  "horizon.graphics.frame_blending": "Frame Blending",
+  "horizon.graphics.frame_blending.tooltip": "Mencampur sedikit gambar dunia sebelumnya agar gerakan terasa lebih halus. HUD tetap tajam. Efek dijeda saat shader pack atau Frame Generation aktif.",
   "Frame Generation": "Pembuatan Bingkai (Frame Generation)",
   "Frame Pacing": "Pengaturan Waktu Bingkai (Frame Pacing)",
   "Frame rate and frame times over the game, with a graph.": "Kecepatan bingkai dan waktu bingkai selama game berjalan, beserta grafiknya.",
