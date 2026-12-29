@@ -1,4 +1,5 @@
 //! Bounded capture-only Metal measurements. No logging or waiting on the hot path.
+use super::ios_pacing::Pace;
 use std::collections::VecDeque;
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::Duration;
@@ -40,6 +41,8 @@ pub(super) struct Context {
     pub(super) pending: Option<u8>,
     pub(super) scene_done: Option<bool>,
     pub(super) decision: Decision,
+    pub(super) pace: Pace,
+    pub(super) pressure: bool,
 }
 
 struct Pending {
@@ -168,6 +171,8 @@ impl RecoveryLog {
 #[derive(Default)]
 struct Intervals {
     count: u32,
+    hinted: u32,
+    hinted_ge30: u32,
     ge25: u32,
     ge30: u32,
     ge50: u32,
@@ -183,12 +188,15 @@ impl Intervals {
     fn record(&mut self, event: Gap) {
         let ns = event.ns;
         self.count += 1;
+        let hinted = event.ctx.pace == Pace::Hinted;
+        self.hinted += u32::from(hinted);
         self.max_ns = self.max_ns.max(ns);
         self.ge25 += u32::from(ns >= 25_000_000);
         if ns < LONG {
             return;
         }
         self.ge30 += 1;
+        self.hinted_ge30 += u32::from(hinted);
         self.ge50 += u32::from(ns >= 50_000_000);
         let same = event.ctx.cpu_gap.is_some_and(|d| d >= Duration::from_nanos(LONG));
         let plus2 = event.plus2.is_some_and(|c| is_drawable_miss(c.cpu_gap, c.drawable));
@@ -443,11 +451,13 @@ impl DisplayTrace {
         );
         for (kind, bucket) in [("adjacent", &self.adjacent), ("bridge", &self.bridged)] {
             log::info!(
-                "Horizon iOS display intervals: kind={kind} count={} ge_25ms={} ge_30ms={} ge_50ms={} max_ms={} slow_same_cpu={} slow_plus2_available={} slow_plus2_drawable={} slow_both={} omitted={}",
+                "Horizon iOS display intervals: kind={kind} count={} ge_25ms={} ge_30ms={} ge_50ms={} max_ms={} slow_same_cpu={} slow_plus2_available={} slow_plus2_drawable={} slow_both={} omitted={} hinted={} hinted_ge_30ms={} unhinted={} unhinted_ge_30ms={}",
                 bucket.count, bucket.ge25, bucket.ge30, bucket.ge50,
                 ms((bucket.count > 0).then_some(bucket.max_ns)), bucket.same_cpu,
                 bucket.available_plus2, bucket.drawable_plus2, bucket.both,
                 bucket.ge30 as usize - bucket.worst.len(),
+                bucket.hinted, bucket.hinted_ge30,
+                bucket.count - bucket.hinted, bucket.ge30 - bucket.hinted_ge30,
             );
             for gap in &bucket.worst {
                 let c = gap.ctx;
@@ -458,7 +468,7 @@ impl DisplayTrace {
                     |end| format!("{:.3}", (i128::from(end) - i128::from(gap.shown)) as f64 / 1e6),
                 );
                 log::info!(
-                    "Horizon iOS display gap: kind={kind} frame={} prev={} t={:.3}s gap_ms={} cpu_gap_ms={} prev_to_submit_ms={} drawable_ms={} decision={:?} commit_display_ms={} queue_ms={} present_gpu_ms={} gpu_display_ms={} complete_lag_ms={} delivery_ms={} transaction={} plus2={} plus2_cpu_ms={} plus2_drawable_ms={} plus2_pending={} plus2_scene_done={} end_minus_display_ms={end_delta}",
+                    "Horizon iOS display gap: kind={kind} frame={} prev={} t={:.3}s gap_ms={} cpu_gap_ms={} prev_to_submit_ms={} drawable_ms={} decision={:?} commit_display_ms={} queue_ms={} present_gpu_ms={} gpu_display_ms={} complete_lag_ms={} delivery_ms={} transaction={} plus2={} plus2_cpu_ms={} plus2_drawable_ms={} plus2_pending={} plus2_scene_done={} end_minus_display_ms={end_delta} pace={:?} hinted={} pressure={} plus2_pace={}",
                     c.frame, gap.prev, c.t.as_secs_f64(), ms(Some(gap.ns)), dur(c.cpu_gap),
                     dur(c.to_submit), dur(c.drawable), c.decision, ms(p.commit_display), ms(p.queue),
                     ms(p.gpu), ms(p.gpu_display), ms(p.completion), ms(p.delivery), p.transaction,
@@ -466,6 +476,8 @@ impl DisplayTrace {
                     dur(next.and_then(|c| c.cpu_gap)), dur(next.and_then(|c| c.drawable)),
                     next.and_then(|c| c.pending).map_or_else(|| "na".to_owned(), |n| n.to_string()),
                     next.and_then(|c| c.scene_done).map_or_else(|| "na".to_owned(), |v| v.to_string()),
+                    c.pace, c.pace == Pace::Hinted, c.pressure,
+                    next.map_or_else(|| "na".to_owned(), |later| format!("{:?}", later.pace)),
                 );
             }
         }
@@ -601,6 +613,29 @@ mod tests {
         assert_eq!(event.phases.gpu_display, Some(17_000_000));
         assert_eq!(event.phases.delivery, Some(7_000_000));
         assert_eq!((q.adjacent.drawable_plus2, q.end_near_display), (1, 1));
+    }
+
+    #[test]
+    fn gap_keeps_the_original_hint_even_if_two_frames_later_we_are_recovering() {
+        let mut q = DisplayTrace::new(Mode::Detail);
+        push(&mut q, 1, 100_000_000, true);
+        push(&mut q, 2, 133_330_000, false);
+        q.pending.back_mut().unwrap().ctx.pace = Pace::Hinted;
+        push(&mut q, 3, 150_000_000, false);
+        push(&mut q, 4, 166_667_000, false);
+        let later = &mut q.pending.back_mut().unwrap().ctx;
+        later.pace = Pace::Resync;
+        later.pressure = true;
+        push(&mut q, 5, u64::MAX, false);
+        push(&mut q, 6, 200_000_000, false);
+        q.finish();
+        assert_eq!((q.adjacent.count, q.adjacent.hinted, q.adjacent.hinted_ge30), (3, 1, 1));
+        assert_eq!((q.bridged.ge30, q.bridged.hinted_ge30), (1, 0));
+        let gap = &q.adjacent.worst[0];
+        assert_eq!(gap.ctx.pace, Pace::Hinted);
+        assert!(!gap.ctx.pressure);
+        assert_eq!(gap.plus2.unwrap().pace, Pace::Resync);
+        assert!(gap.plus2.unwrap().pressure);
     }
 
     #[test]
