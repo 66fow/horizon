@@ -141,6 +141,7 @@ pub enum H {
     Upscaling,
     UpscalingSharpness,
     ScreenshotQuality,
+    FrameBlending,
     FrameGeneration,
     Hdr,
     HdrBlackLevel,
@@ -448,6 +449,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             H::ScreenshotQuality,
                             None,
                             "F2 screenshots at this many times the game's resolution. Higher takes longer.",
+                        ),
+                        h(
+                            H::FrameBlending,
+                            Low,
+                            "horizon.graphics.frame_blending.tooltip",
                         ),
                         h(
                             H::FrameGeneration,
@@ -1025,6 +1031,10 @@ impl H {
             H::ScreenshotQuality => {
                 labelled("Screenshot Quality", format!("{}x", g.screenshot_quality))
             }
+            H::FrameBlending => match g.frame_blending {
+                0 => labelled("horizon.graphics.frame_blending", "Off"),
+                n => labelled_percent("horizon.graphics.frame_blending", n),
+            },
             H::FrameGeneration => labelled("Frame Generation", g.frame_generation.label()),
             // Off where the device can't draw HDR's frame (`Item::blocked`), as HDR is there,
             // while the saved mode waits for a device that can.
@@ -1191,6 +1201,9 @@ impl H {
                     back,
                 )
             }
+            H::FrameBlending => {
+                g.frame_blending = step(&crate::graphics::FRAME_BLENDING, g.frame_blending, back)
+            }
             H::FrameGeneration => {
                 g.frame_generation = step(&FrameGeneration::ALL, g.frame_generation, back)
             }
@@ -1317,9 +1330,6 @@ impl Item {
             Item::Vanilla(Opt::MaxAnisotropy) if s.file.int("textureFiltering") != 2 => {
                 Some("Only with Anisotropic texture filtering.")
             }
-            Item::Horizon(H::LeafCulling) if !s.horizon.vanilla_models(&s.resource_packs) => {
-                Some("Only with the default resource pack.")
-            }
             _ => None,
         }
     }
@@ -1433,6 +1443,7 @@ impl Item {
                         | H::PresentMode
                         | H::Workers
                         | H::ParallelTick
+                        | H::FrameBlending
                         | H::FrameGeneration
                         | H::BatteryMode
                         | H::ShadowCache
@@ -1485,6 +1496,9 @@ impl Item {
 /// Whether a setting is on the screen now: Upscaling only while TAA is, which does it.
 fn shown(item: Item, s: &Settings) -> bool {
     match item {
+        Item::Horizon(H::FrameBlending) => {
+            crate::options_ui::HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed)
+        }
         Item::Horizon(H::Upscaling) => s.horizon.taa,
         Item::Extra(crate::extras::Item::Fullbright) => !s.fullbright_held,
         _ => true,
@@ -2435,6 +2449,20 @@ mod tests {
     }
 
     #[test]
+    fn frame_blending_cycles_without_changing_the_preset_or_frame_generation() {
+        let mut s = Settings::default();
+        s.horizon.preset = Preset::Balanced;
+        let blend = Item::Horizon(H::FrameBlending);
+        assert_eq!(s.horizon.frame_blending, 0);
+        for (back, percent) in [(false, 20), (false, 30), (false, 0), (true, 30)] {
+            blend.cycle(&mut s, back, FB, &NONE);
+            assert_eq!(s.horizon.frame_blending, percent);
+            assert_eq!(s.horizon.preset, Preset::Balanced);
+            assert_eq!(s.horizon.frame_generation, FrameGeneration::Off);
+        }
+    }
+
+    #[test]
     fn screenshot_quality_cycles_1_2_4_8_and_keeps_the_preset() {
         let mut s = Settings::default();
         Item::Horizon(H::Preset).cycle(&mut s, false, [854, 480], &NONE);
@@ -2953,15 +2981,12 @@ mod tests {
         assert_eq!(s.horizon.leaf_culling, LeafCullingMode::Hidden);
         assert_eq!(s.horizon.preset, Preset::Custom);
 
-        // A custom resource pack blocks leaf culling and explains why.
+        // Geometry validation keeps supported culling available with custom packs.
         s.resource_packs = vec!["vanilla".into(), "faithful.zip".into()];
-        assert_eq!(
-            item.blocked(&s, &NONE),
-            Some("Only with the default resource pack.")
-        );
+        assert_eq!(item.blocked(&s, &NONE), None);
         let before_mode = s.horizon.leaf_culling;
         item.cycle(&mut s, false, FB, &NONE);
-        assert_eq!(s.horizon.leaf_culling, before_mode);
+        assert_ne!(s.horizon.leaf_culling, before_mode);
         let screen_row = GraphicsScreen::default()
             .sheets(&s)
             .into_iter()
@@ -2969,11 +2994,8 @@ mod tests {
             .flat_map(|g| g.rows)
             .find(|row| row.id == item)
             .unwrap();
-        assert!(!screen_row.live);
-        assert_eq!(
-            screen_row.why.as_deref(),
-            Some("Only with the default resource pack.")
-        );
+        assert!(screen_row.live);
+        assert_eq!(screen_row.why, None);
 
         s.resource_packs = vec!["vanilla".into()];
         assert_eq!(item.blocked(&s, &NONE), None);
