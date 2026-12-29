@@ -536,6 +536,8 @@ impl Upscaling {
     }
 }
 
+/// Previous world's share in percent; zero keeps the direct presentation path.
+pub const FRAME_BLENDING: [u32; 3] = [0, 20, 30];
 /// The Screenshot Quality choices, times the game's resolution.
 pub const SCREENSHOT_QUALITIES: [u32; 4] = [1, 2, 4, 8];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -793,8 +795,8 @@ pub fn gpu_culling_lost() -> bool {
 
 impl Graphics {
     /// Whether the selected packs leave vanilla's block models in place.
-    /// Horizon's occlusion assumptions (entity and leaf culling) hold only
-    /// for those: a pack can replace an opaque cube's model or a leaf's.
+    /// Entity-occlusion prechecks require vanilla models; leaf culling validates
+    /// resolved leaf geometry independently during resource loading.
     pub fn vanilla_models(&self, resource_packs: &[String]) -> bool {
         resource_packs.iter().all(|id| id == "vanilla")
     }
@@ -811,26 +813,17 @@ impl Graphics {
             .chain(server_packs)
             .all(|id| id == "vanilla")
     }
-    /// The leaf culling the mesher may apply. A pack that can replace leaf
-    /// models falls back to `Off`, which draws exactly vanilla's leaves.
-    pub fn leaf_culling_effective(&self, resource_packs: &[String]) -> LeafCullingMode {
-        if self.vanilla_models(resource_packs) {
-            self.leaf_culling
-        } else {
-            LeafCullingMode::Off
-        }
+    /// The selected mode; the mesher validates resolved leaf geometry before applying it.
+    pub fn leaf_culling_effective(&self, _resource_packs: &[String]) -> LeafCullingMode {
+        self.leaf_culling
     }
     /// The effective mode when local and server resource packs are active.
     pub fn leaf_culling_effective_with_server_packs<'a>(
         &self,
-        resource_packs: impl IntoIterator<Item = &'a str>,
-        server_packs: impl IntoIterator<Item = &'a str>,
+        _resource_packs: impl IntoIterator<Item = &'a str>,
+        _server_packs: impl IntoIterator<Item = &'a str>,
     ) -> LeafCullingMode {
-        if self.vanilla_models_with_server_packs(resource_packs, server_packs) {
-            self.leaf_culling
-        } else {
-            LeafCullingMode::Off
-        }
+        self.leaf_culling
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -854,9 +847,8 @@ pub struct Graphics {
     pub entity_culling_precheck: u32,
     /// Skip particles outside the view or hidden behind opaque terrain.
     pub particle_culling: ParticleCullingMode,
-    /// Terrain leaf faces inside a canopy (see [`LeafCullingMode`]); `Off` draws
-    /// vanilla's fancy leaves. Ignored with a resource pack that may replace
-    /// the vanilla leaf models ([`Graphics::leaf_culling_effective`]).
+    /// Terrain leaf faces inside a canopy; resolved leaf geometry determines
+    /// which model faces are safe to cull.
     pub leaf_culling: LeafCullingMode,
     /// Draw regular ice opaque in the solid pass, without its see-through texture.
     pub opaque_ice: bool,
@@ -922,6 +914,8 @@ pub struct Graphics {
     pub upscaling_sharpness: u32,
     /// F2 screenshots at this many times the game's resolution: 1, 2, 4 or 8.
     pub screenshot_quality: u32,
+    /// How much of the previous world frame to show, in percent (no HUD).
+    pub frame_blending: u32,
     /// Frame generation (Horizon setting), off by default.
     pub frame_generation: FrameGeneration,
     /// HDR output (HDR10, or scRGB), where the display path offers it.
@@ -1037,6 +1031,7 @@ impl Default for Graphics {
             upscaling: Upscaling::Native,
             upscaling_sharpness: 85,
             screenshot_quality: 1,
+            frame_blending: 0,
             frame_generation: FrameGeneration::Off,
             hdr: HdrMode::Off,
             hdr_paper_white: 0,
@@ -1226,6 +1221,12 @@ impl Graphics {
                         .filter(|q| SCREENSHOT_QUALITIES.contains(q))
                         .unwrap_or(1)
                 }
+                "frameBlending" => {
+                    let percent = number(0);
+                    if FRAME_BLENDING.contains(&percent) {
+                        g.frame_blending = percent;
+                    }
+                }
                 "frameGeneration" => g.frame_generation = FrameGeneration::parse(value),
                 "hdr" => g.hdr = HdrMode::parse(value, g.hdr),
                 "hdrLook" => look = HdrLook::parse(value),
@@ -1290,7 +1291,7 @@ impl Graphics {
     }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nleafCullingMigration:1\nopaqueIce:{}\nnoBlockShading:{}\nnoEntityShading:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
+            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nleafCullingMigration:1\nopaqueIce:{}\nnoBlockShading:{}\nnoEntityShading:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeBlending:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
             self.preset.name(),
             self.lod_distance,
             self.far_detail.name(),
@@ -1337,6 +1338,7 @@ impl Graphics {
             self.upscaling.name(),
             self.upscaling_sharpness,
             self.screenshot_quality,
+            self.frame_blending,
             self.frame_generation.name(),
             self.hdr.key(),
             self.hdr_paper_white,
@@ -1742,6 +1744,7 @@ mod tests {
             upscaling: Upscaling::Balanced,
             upscaling_sharpness: 40,
             screenshot_quality: 4,
+            frame_blending: 30,
             frame_generation: FrameGeneration::Fsr31,
             hdr: HdrMode::On,
             hdr_paper_white: 240,
@@ -2014,7 +2017,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_packs_turn_leaf_culling_off() {
+    fn custom_packs_keep_the_selected_leaf_mode_for_geometry_validation() {
         let g = Graphics {
             leaf_culling: LeafCullingMode::Hollow,
             ..Graphics::default()
@@ -2027,13 +2030,13 @@ mod tests {
         assert!(!g.vanilla_models(&["vanilla".into(), "My Pack".into()]));
         assert_eq!(
             g.leaf_culling_effective(&["vanilla".into(), "My Pack".into()]),
-            LeafCullingMode::Off
+            LeafCullingMode::Hollow
         );
         assert_eq!(g.leaf_culling_effective(&[]), LeafCullingMode::Hollow);
     }
 
     #[test]
-    fn server_pack_apply_disables_leaf_culling_and_removal_restores_it() {
+    fn server_pack_geometry_is_validated_without_disabling_the_selected_leaf_mode() {
         let g = Graphics {
             leaf_culling: LeafCullingMode::Solid,
             ..Graphics::default()
@@ -2043,15 +2046,15 @@ mod tests {
 
         assert_eq!(
             g.leaf_culling_effective_with_server_packs(selected, applied_server_pack),
-            LeafCullingMode::Off,
-            "an applied server pack can replace block models"
+            LeafCullingMode::Solid,
+            "resolved server-pack models are checked by the mesher"
         );
         assert!(!g.vanilla_models_with_server_packs(selected, applied_server_pack));
 
         assert_eq!(
             g.leaf_culling_effective_with_server_packs(selected, []),
             LeafCullingMode::Solid,
-            "removing the server pack restores the selected local mode"
+            "the selected local mode remains active"
         );
         assert!(g.vanilla_models_with_server_packs(selected, []));
     }
