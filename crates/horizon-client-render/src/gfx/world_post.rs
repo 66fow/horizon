@@ -10,6 +10,8 @@
 
 use glam::{DMat4, DVec3, Mat4, Vec2};
 
+mod frame_blend;
+
 /// The least a world is scaled to when memory runs out.
 const MIN_SCALE: f32 = 0.25;
 /// The TAA history format: 8 bits would band as frames accumulate.
@@ -175,6 +177,7 @@ pub struct Post {
     /// own (`Capabilities::jitter`), which reads the offset in `frame.jitter`.
     jitter_on: bool,
     target: Option<WorldTarget>,
+    blend: Option<Box<frame_blend::Blend>>,
     taa_resources: Option<TaaResources>,
     /// Frames jittered so far (the Halton index), and which history the next resolve writes.
     taa_frame: u32,
@@ -377,6 +380,7 @@ impl Post {
             taa_on: false,
             jitter_on: false,
             target: None,
+            blend: None,
             taa_resources,
             taa_frame: 0,
             taa_previous: None,
@@ -388,13 +392,14 @@ impl Post {
     // History stores baked light, so a change must reject it before jitter records the next frame.
     pub(super) fn baked_light(&mut self, key: LightKey) {
         if self.light_key != Some(key) {
-            self.taa_previous = None;
+            self.forget_history();
             self.light_key = Some(key);
         }
     }
 
     /// TAA's next frame starts without history: what it kept was drawn by another pipeline.
     pub(super) fn forget_history(&mut self) {
+        self.interrupt_blend();
         self.taa_previous = None;
     }
 
@@ -564,6 +569,9 @@ impl Post {
         pack: bool,
     ) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
         if self.scale == 1.0 && !self.antialias && !self.taa_on && !always {
+            if self.target.is_some() {
+                self.release_blend_targets();
+            }
             self.target = None;
             return None;
         }
@@ -579,6 +587,8 @@ impl Post {
             {
                 break;
             }
+            // The optional blend groups can retain this target or its TAA history.
+            self.release_blend_targets();
             self.target = None;
             // Errors raised are fatal, so catch an out-of-memory one and scale down. A texture
             // that failed is invalid, so its view fails validation too: catch that as well.
@@ -808,18 +818,24 @@ impl Post {
         screen: &wgpu::TextureView,
         mut timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
-        let Some(target) = &self.target else { return };
-        let Some((res, frame, taa)) = self.taa_frame() else {
-            self.finish_with(encoder, screen, &target.group, timing.as_deref_mut());
-            return;
-        };
-        let shown = res.resolve(uploads, encoder, &frame, taa, timing.as_deref_mut());
-        let pipeline = if self.taa_upscale() > 1.0 {
-            &self.sharpen
-        } else {
-            &self.copy
-        };
-        self.draw_onto(encoder, screen, shown, pipeline, timing);
+        if let Some((res, frame, taa)) = self.taa_frame() {
+            // Resolve first. Blending is display-only: never write back into TAA.
+            let shown = res.resolve(uploads, encoder, &frame, taa, timing.as_deref_mut());
+            let pipeline = if self.taa_upscale() > 1.0 {
+                &self.sharpen
+            } else {
+                &self.copy
+            };
+            if let Some((group, pipeline)) = self.blend_draw() {
+                self.draw_onto(encoder, screen, group, pipeline, "Frame Blending", timing);
+            } else {
+                self.draw_onto(encoder, screen, shown, pipeline, "Post", timing);
+            }
+        } else if let Some((group, pipeline)) = self.blend_draw() {
+            self.draw_onto(encoder, screen, group, pipeline, "Frame Blending", timing);
+        } else if let Some(target) = &self.target {
+            self.finish_with(encoder, screen, &target.group, timing);
+        }
     }
 
     /// TAA's resolve of this frame, when `jitter` had it on: the world anti-aliased, for a
@@ -843,7 +859,7 @@ impl Post {
         let Some(sharpened) = sharpened else {
             return Some(taa.history[(frame.index % 2) as usize].clone());
         };
-        self.draw_onto(encoder, &sharpened, shown, &self.sharpen, timing);
+        self.draw_onto(encoder, &sharpened, shown, &self.sharpen, "Post", timing);
         Some(sharpened)
     }
 
@@ -896,7 +912,7 @@ impl Post {
         } else {
             &self.copy
         };
-        self.draw_onto(encoder, screen, group, pipeline, timing);
+        self.draw_onto(encoder, screen, group, pipeline, "Post", timing);
     }
 
     /// Draw what `group` binds onto `screen` through `pipeline`.
@@ -906,6 +922,7 @@ impl Post {
         screen: &wgpu::TextureView,
         group: &wgpu::BindGroup,
         pipeline: &wgpu::RenderPipeline,
+        name: &'static str,
         timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
         let attachments = [Some(wgpu::RenderPassColorAttachment {
@@ -919,7 +936,7 @@ impl Post {
         })];
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Horizon post"),
-            timestamp_writes: timing.and_then(|t| t.writes("Post")),
+            timestamp_writes: timing.and_then(|t| t.writes(name)),
             color_attachments: &attachments,
             ..Default::default()
         });
@@ -937,9 +954,26 @@ fn sharpen_pipeline(
     format: wgpu::TextureFormat,
     sharpness: f32,
 ) -> wgpu::RenderPipeline {
-    let constants = [("sharpness", f64::from(sharpness))];
+    post_pipeline(
+        device,
+        shader,
+        layout,
+        format,
+        "fs_sharpen",
+        &[("sharpness", f64::from(sharpness))],
+    )
+}
+
+fn post_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    entry: &str,
+    constants: &[(&str, f64)],
+) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Horizon sharpen"),
+        label: Some(entry),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -952,9 +986,9 @@ fn sharpen_pipeline(
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_sharpen"),
+            entry_point: Some(entry),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &constants,
+                constants,
                 ..Default::default()
             },
             targets: &[Some(wgpu::ColorTargetState {
