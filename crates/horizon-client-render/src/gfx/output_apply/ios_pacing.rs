@@ -144,8 +144,8 @@ impl Cadence {
         let delayed = gap >= ms(24) || wait >= ms(22);
         let miss = delayed && wait >= ms(20) && wait >= gap * 3 / 4;
         if delayed {
-            // Only an isolated lost refresh after two paced presents qualifies.
-            // Drain both Metal slots and see one more on-time frame before reuse.
+            // Distinguish an isolated lost refresh in the trace, but keep the
+            // same recovery guard for it as for a cluster of late drawables.
             self.resync = was_quiet && self.flight == 3 && miss
                 && (ms(30)..=ms(37)).contains(&gap) && held < ms(2);
             self.pressure = HOLD;
@@ -164,13 +164,11 @@ impl Cadence {
                 self.resync = false;
             }
         }
-        // Keep the full work throttle even when a clean cadence returns early.
+        // Keep hints off while the recovery guard is still throttling work.
+        // An isolated miss used to rearm after only three clean frames, before
+        // this eight-present guard ended. Require the full guard and cadence.
         self.resync &= self.pressure != 0;
-        let ready = if self.resync {
-            self.steady >= 3
-        } else {
-            self.steady >= STEADY && !self.under_pressure()
-        };
+        let ready = self.steady >= STEADY && !self.under_pressure();
         let pace = ready && !self.backed_off();
         self.flight = ((self.flight & 1) << 1) | u8::from(pace);
         pace
@@ -270,19 +268,21 @@ mod tests {
     }
 
     #[test]
-    fn isolated_drawable_miss_relocks_after_three_clean_frames_but_keeps_work_bounded() {
+    fn isolated_drawable_miss_keeps_the_full_guard_before_relocking() {
         let mut r = Replay::open();
         r.stable();
         assert_eq!(r.cadence.state(), Pace::Hinted);
         // Sync A13 #24684 displayed late; #24686 stalled in nextDrawable.
         assert!(!r.frame(33_424, 29_356));
         assert_eq!(r.cadence.state(), Pace::Resync);
-        assert!(!r.frame(16_667, 13_300));
-        assert!(!r.frame(16_667, 13_300));
+        for _ in 0..7 {
+            assert!(!r.frame(16_667, 13_300));
+            assert!(r.cadence.under_pressure());
+        }
         assert!(r.frame(16_667, 13_300));
         assert_eq!(r.cadence.state(), Pace::Hinted);
-        assert!(r.cadence.under_pressure());
-        // A second miss inside the guard is no longer isolated.
+        assert!(!r.cadence.under_pressure());
+        // One rearmed hint is not two paced submissions.
         assert!(!r.frame(33_446, 29_816));
         assert_eq!(r.cadence.state(), Pace::Hold);
         for _ in 0..7 {
@@ -292,7 +292,33 @@ mod tests {
     }
 
     #[test]
-    fn fast_catchup_and_late_wake_cancel_early_relock() {
+    fn repeated_drawable_misses_restart_the_guard_without_hint_churn() {
+        let mut r = Replay::open();
+        r.stable();
+        // Recorded slow drawable pairs at N+2, around t=464.4 s in capture 1,
+        // with a nominal clean interval between each pair.
+        for (gap, wait) in [
+            (33_806, 30_826),
+            (33_878, 30_761),
+            (33_445, 29_857),
+            (33_384, 30_231),
+            (33_597, 30_568),
+            (33_572, 30_286),
+        ] {
+            assert!(!r.frame(gap, wait));
+            assert!(!r.frame(16_667, 13_300));
+            assert!(r.cadence.under_pressure());
+        }
+        // The clean frame above consumed only one slot of the final guard.
+        for _ in 0..6 {
+            assert!(!r.frame(16_667, 13_300));
+        }
+        assert!(r.frame(16_667, 13_300));
+        assert!(!r.cadence.under_pressure());
+    }
+
+    #[test]
+    fn fast_catchup_and_late_wake_do_not_shorten_the_guard() {
         for (gap, wait) in [(4_000, 60), (33_200, 3_000), (16_600, 800)] {
             let mut r = Replay::open();
             r.stable();
