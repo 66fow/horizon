@@ -34,7 +34,7 @@ env:
 jobs:
   ipa:
     name: Build IPA
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 180
     defaults:
       run:
