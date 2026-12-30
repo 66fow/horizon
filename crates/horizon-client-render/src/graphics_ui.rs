@@ -2454,7 +2454,18 @@ mod tests {
         s.horizon.preset = Preset::Balanced;
         let blend = Item::Horizon(H::FrameBlending);
         assert_eq!(s.horizon.frame_blending, 0);
-        for (back, percent) in [(false, 20), (false, 30), (false, 0), (true, 30)] {
+        for (back, percent) in [
+            (false, 20),
+            (false, 30),
+            (false, 40),
+            (false, 50),
+            (false, 0),
+            (true, 50),
+            (true, 40),
+            (true, 30),
+            (true, 20),
+            (true, 0),
+        ] {
             blend.cycle(&mut s, back, FB, &NONE);
             assert_eq!(s.horizon.frame_blending, percent);
             assert_eq!(s.horizon.preset, Preset::Balanced);
