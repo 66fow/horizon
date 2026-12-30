@@ -537,7 +537,7 @@ impl Upscaling {
 }
 
 /// Previous world's share in percent; zero keeps the direct presentation path.
-pub const FRAME_BLENDING: [u32; 3] = [0, 20, 30];
+pub const FRAME_BLENDING: [u32; 5] = [0, 20, 30, 40, 50];
 /// The Screenshot Quality choices, times the game's resolution.
 pub const SCREENSHOT_QUALITIES: [u32; 4] = [1, 2, 4, 8];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1744,7 +1744,7 @@ mod tests {
             upscaling: Upscaling::Balanced,
             upscaling_sharpness: 40,
             screenshot_quality: 4,
-            frame_blending: 30,
+            frame_blending: 50,
             frame_generation: FrameGeneration::Fsr31,
             hdr: HdrMode::On,
             hdr_paper_white: 240,
