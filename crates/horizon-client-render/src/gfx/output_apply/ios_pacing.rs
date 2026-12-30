@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 // absolute deadline. Leave ~1.67 ms of margin on a 60 Hz panel so small
 // variations in the scan interval cannot turn 60 Hz into a 30 FPS target.
 pub(super) const FLOOR: Duration = Duration::from_millis(15);
+// A little more scheduling room at full rate. Keep the existing floor through
+// startup and recovery, and never use the shorter one to pace a slow scene.
+pub(super) const RELAXED_FLOOR: Duration = Duration::from_micros(14_500);
+const SETTLED: u8 = 32;
 const STEADY: u8 = 6;
 const HOLD: u8 = 8;
 
@@ -33,6 +37,9 @@ pub(super) struct Cadence {
     // current decision. Three misses in the last 32 hints latch a fallback.
     flight: u8,
     misses: u32,
+    // Track the subset of hints sent with extra margin, also at N-2.
+    relaxed_flight: u8,
+    relaxed_misses: u64,
     pressure: u8,
 }
 
@@ -44,6 +51,7 @@ impl Cadence {
         self.last = None;
         self.steady = 0;
         self.flight = 0;
+        self.relaxed_flight = 0;
         self.pressure = 0;
     }
 
@@ -57,6 +65,7 @@ impl Cadence {
         if self.loading != loading {
             self.steady = 0;
             self.flight = 0;
+            self.relaxed_flight = 0;
             self.resync = false;
         }
         self.allowed = playing && !loading;
@@ -85,6 +94,16 @@ impl Cadence {
         self.misses.count_ones() >= 3
     }
 
+    // Two misses in 64 relaxed submissions latch the original policy for this
+    // renderer. The existing fallback for *all* hints remains independent.
+    pub(super) fn margin_disabled(&self) -> bool {
+        self.relaxed_misses.count_ones() >= 2
+    }
+
+    pub(super) fn floor(&self) -> Duration {
+        if self.relaxed_flight & 1 != 0 { RELAXED_FLOOR } else { FLOOR }
+    }
+
     // Only queued, automatic uploads use this limit. Ease off the cap as
     // the queue grows; under sustained load let the existing time budget
     // drain it. A single oversized nearest mesh must always make progress.
@@ -94,6 +113,16 @@ impl Cadence {
         pending: usize,
         normal: Duration,
     ) -> (Duration, u64) {
+        self.upload_budget_at(arriving, pending, normal, Instant::now())
+    }
+
+    fn upload_budget_at(
+        &self,
+        arriving: bool,
+        pending: usize,
+        normal: Duration,
+        now: Instant,
+    ) -> (Duration, u64) {
         let scale: u64 = match pending {
             0..=255 => 1,
             256..=511 => 2,
@@ -102,7 +131,12 @@ impl Cadence {
         };
         // Arrival can normally spend 6 ms in one frame. Bound time as well as
         // bytes: many small meshes can exhaust the former before the latter.
-        let (us, mib) = if self.under_pressure() {
+        // The event loop or update may already have spent half of this frame.
+        // Bound only small automatic batches for this turn, without triggering
+        // recovery. The caller always lets the nearest mesh through first.
+        let late_start = self.allowed && self.flight & 1 != 0 && (2..=255).contains(&pending)
+            && self.last.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(8));
+        let (us, mib) = if self.under_pressure() || late_start {
             (750, 1)
         } else if self.loading || (self.allowed && arriving) {
             (1_500, 2)
@@ -134,6 +168,7 @@ impl Cadence {
         let Some((gap, wait)) = gap.zip(wait) else {
             self.steady = 0;
             self.flight = 0;
+            self.relaxed_flight = 0;
             self.resync = false;
             if wait.is_some_and(|w| w >= Duration::from_millis(22)) {
                 self.pressure = HOLD;
@@ -156,6 +191,9 @@ impl Cadence {
         if self.flight & 2 != 0 && !self.backed_off() {
             self.misses = (self.misses << 1) | u32::from(miss);
         }
+        if self.relaxed_flight & 2 != 0 && !self.margin_disabled() {
+            self.relaxed_misses = (self.relaxed_misses << 1) | u64::from(miss);
+        }
         if (ms(13)..=ms(20)).contains(&gap) && wait >= ms(2) && held < ms(2) {
             self.steady = self.steady.saturating_add(1);
         } else {
@@ -170,6 +208,11 @@ impl Cadence {
         self.resync &= self.pressure != 0;
         let ready = self.steady >= STEADY && !self.under_pressure();
         let pace = ready && !self.backed_off();
+        // Only relax a present when a normal 60 Hz interval is dominated by
+        // drawable wait. No sleeps or extra callbacks, including outside traces.
+        let relaxed = pace && self.steady >= SETTLED && !self.margin_disabled()
+            && (ms(15)..=ms(18)).contains(&gap) && wait >= gap / 2 && held < ms(1);
+        self.relaxed_flight = ((self.relaxed_flight & 1) << 1) | u8::from(relaxed);
         self.flight = ((self.flight & 1) << 1) | u8::from(pace);
         pace
     }
@@ -351,6 +394,71 @@ mod tests {
         assert!(!r.frame(33_333, 30_000));
         assert_eq!(r.cadence.state(), Pace::Paused);
         assert!(!r.cadence.under_pressure());
+    }
+
+    #[test]
+    fn added_margin_needs_a_settled_frame_and_restores_base_after_a_miss() {
+        let mut r = Replay::open();
+        for _ in 0..32 {
+            r.frame(16_667, 13_000);
+            assert_eq!(r.cadence.floor(), FLOOR);
+        }
+        assert!(r.frame(16_781, 13_022)); // #10982 from the Dec 30 trace
+        assert_eq!(r.cadence.floor(), RELAXED_FLOOR);
+        assert!(r.frame(16_445, 13_026));
+        assert!(!r.frame(33_547, 31_084));
+        assert_eq!(r.cadence.state(), Pace::Resync);
+        for _ in 0..7 {
+            assert!(!r.frame(16_667, 13_000));
+        }
+        assert!(r.frame(16_667, 13_000));
+        assert_eq!(r.cadence.floor(), FLOOR);
+        assert!(!r.cadence.margin_disabled());
+        for _ in 0..32 {
+            r.frame(16_667, 13_000);
+        }
+        assert_eq!(r.cadence.floor(), RELAXED_FLOOR);
+        // A late wake with little drawable wait is not a relaxed candidate.
+        assert!(r.frame(16_667, 4_000));
+        assert_eq!(r.cadence.floor(), FLOOR);
+        r.cadence.pause();
+        assert_eq!(r.cadence.relaxed_flight, 0);
+    }
+
+    #[test]
+    fn two_misses_revert_only_the_margin_and_use_the_n_minus_two_choice() {
+        let mut r = Replay::open();
+        for _ in 0..2 {
+            for _ in 0..40 {
+                r.frame(16_667, 13_000);
+            }
+            assert_eq!(r.cadence.floor(), RELAXED_FLOOR);
+            assert!(r.frame(16_667, 3_000));
+            assert_eq!(r.cadence.floor(), FLOOR);
+            assert!(!r.frame(33_573, 30_523));
+        }
+        assert!(r.cadence.margin_disabled());
+        assert!(!r.cadence.backed_off());
+        for _ in 0..80 {
+            r.frame(16_667, 13_000);
+            assert_eq!(r.cadence.floor(), FLOOR);
+        }
+        assert_eq!(r.cadence.state(), Pace::Hinted);
+    }
+
+    #[test]
+    fn late_start_limits_only_this_turn_and_keeps_the_backlog_escape() {
+        let mut r = Replay::open();
+        r.stable();
+        let normal = D::from_millis(2);
+        let late = r.clock + D::from_millis(9);
+        let budget = |pending| r.cadence.upload_budget_at(false, pending, normal, late);
+        assert_eq!(budget(12), (D::from_micros(750), 1 << 20));
+        assert_eq!(budget(1), (normal, 0));
+        assert_eq!(budget(256), (normal, 0));
+        assert!(!r.cadence.under_pressure());
+        assert!(r.frame(16_667, 12_000));
+        assert_eq!(r.cadence.upload_budget_at(false, 12, normal, r.clock), (normal, 0));
     }
 
     #[test]
